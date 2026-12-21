@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Container version="2">
+  <Name>even-dot</Name>
+  <Repository>ghcr.io/karilaa-dev/even-dot:latest</Repository>
+  <Registry>https://github.com/karilaa-dev/even-dot/pkgs/container/even-dot</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/karilaa-dev/even-dot/issues</Support>
+  <Project>https://github.com/karilaa-dev/even-dot</Project>
+  <ReadMe>https://github.com/karilaa-dev/even-dot#unraid</ReadMe>
+  <Overview>Connect Even AI Custom Agent to one existing personal ChatGPT Dot. Run the offline setup command in the README first. Keep the API private.</Overview>
+  <Category>Productivity:</Category>
+  <Config Name="API port" Target="8080" Default="8080" Mode="tcp" Description="Use the host port in Even App." Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+  <Config Name="Private appdata" Target="/data" Default="/mnt/user/appdata/even-dot" Mode="rw" Description="Prepare with setup first. Owner 10001:10001, mode 0700. Contains renewable ChatGPT credentials." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/even-dot</Config>
+</Container>

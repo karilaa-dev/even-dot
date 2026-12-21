@@ -1,0 +1,8 @@
+/even-dot
+/data/
+/config.json
+/.config-*
+/pending
+.env*
+*.test
+*.out

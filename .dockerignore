@@ -1,0 +1,9 @@
+**
+!go.mod
+!go.sum
+!main.go
+!config.go
+!dot.go
+!http.go
+!LICENSE
+!NOTICE
