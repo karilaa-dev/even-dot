@@ -4,7 +4,55 @@ Use your existing personal ChatGPT Dot as an [Even AI Custom Agent](https://supp
 One instance shares one conversation across all requests. Text only. This is an
 unofficial integration with an undocumented protocol that can change or block access.
 
-## Unraid
+## Private web login
+
+For a personal, self-hosted instance, you can sign in on the bridge website
+without installing Beeper or copying ChatGPT credentials. This uses a private
+[Codex app-server device login](https://developers.openai.com/codex/app-server#auth-endpoints).
+The standard third-party ChatGPT OAuth scopes do not include Dot messaging.
+This integration is experimental. OpenAI may restrict access to the private
+Dot endpoints. Only use a server you trust with broader account access.
+
+1. Select your primary Dot in ChatGPT. Open the private HTTPS site on a device
+   owned by the configured Tailscale user. Choose **Sign in with ChatGPT**.
+2. Copy the one-time code, select **Continue on OpenAI**, and approve Codex
+   on `auth.openai.com` using the same ChatGPT account. If prompted, enable
+   device-code sign-in in ChatGPT security settings. Never share the code.
+3. Return to the tab. Once the server verifies your Dot, select **Create
+   connection token**. Save it immediately. Replacing it invalidates the old token.
+4. In **Even AI → Settings → Agent configuration → Custom agent**, use a unique
+   name, the full URL shown on the page and the Even connection token. Save
+   checks the model list. Select the agent to start chatting.
+
+### Server configuration
+
+Web login is opt-in. Start with a new private data directory owned by
+`10001:10001`, mode `0700`, mounted at `/data`. Use a loopback-only binding such
+as `-p 127.0.0.1:18089:8080` and a private [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
+HTTPS proxy. On Unraid, remove the template's normal port mapping and set
+the loopback binding in Extra Parameters. Add these three environment variables.
+
+| Variable | Value |
+| --- | --- |
+| `LOGIN_HOST` | Exact HTTPS hostname, without scheme or path |
+| `LOGIN_PROXY_IP` | Source IP of the trusted proxy as seen inside the container, often the Docker bridge gateway |
+| `LOGIN_OWNER_SHA256` | Lowercase hex SHA-256 of your lowercase Tailscale login name, without a trailing newline |
+
+The proxy must strip and set `Tailscale-User-Login`. Only trust a proxy IP
+that untrusted clients cannot use. Keep the origin off the LAN and the public
+internet. Tagged clients lack user identity and cannot manage login.
+The Even API still requires its own token.
+
+The Docker image includes the pinned Codex app-server. It runs over stdio
+only for sign-in and renewal, with a dedicated profile under `/data/login-*`.
+The server checks the same account, room and members on reconnect. Protect
+the entire volume and its backups. Session state is unencrypted. If the
+session expires, return to the site and sign in again with the same account.
+
+## Unraid with existing credentials
+
+This alternative uses a local terminal for setup. Leave the web login
+variables unset. Existing manual configurations keep using this mode.
 
 1. Select your primary Dot in ChatGPT. Have your own ChatGPT **access token**
    and renewable **session token** ready. These are account credentials with
@@ -69,7 +117,8 @@ Both routes require `Authorization: Bearer <connection-token>`.
 Build with Go 1.27 using `go build .` or `docker build -t even-dot .`.
 Run `go test -race ./...` and `go vet ./...` offline after downloading modules.
 The binary accepts `DATA_DIR` (default `/data`, mode 0700) and `PORT` (default `8080`).
-Use `even-dot setup` before running `even-dot`.
+For a native web login build, install `codex-app-server` 0.177.1 on PATH.
+The Docker image bundles it under the [Apache 2.0 license](licenses/codex-LICENSE).
 
 [AGPL-3.0](LICENSE). Uses [Beeper's ChatGPT Dots client](https://github.com/beeper/chatgpt-dots/tree/99a7e1d463cb3c085724a76e57cd207b110818c9/pkg/chatgpt),
 copyright © 2026 Beeper. See [NOTICE](NOTICE) for dependency licenses.

@@ -5,6 +5,10 @@ Includes pkg/chatgpt from github.com/beeper/chatgpt-dots
 Copyright (c) 2026 Beeper, GNU AGPL version 3.
 https://github.com/beeper/chatgpt-dots/tree/99a7e1d463cb3c085724a76e57cd207b110818c9
 
+The Docker image also bundles the unmodified OpenAI Codex app-server.
+https://github.com/openai/codex/releases/tag/rust-v0.177.1
+See licenses/codex-LICENSE and licenses/codex-NOTICE for its terms.
+
 The following notices apply to the Go toolchain and linked modules.
 See go.mod and go.sum for source versions and checksums.
 

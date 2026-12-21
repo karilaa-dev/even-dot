@@ -51,19 +51,15 @@ func run() error {
 			return errors.New("PORT must be between 1 and 65535")
 		}
 	}
-	cfg, err := load(dir)
-	if err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	d, err := connect(ctx, cfg, dir, nil)
+	h, err := service(ctx, dir)
 	if err != nil {
 		return err
 	}
-	go d.watch(ctx)
+
 	srv := &http.Server{
-		Addr: ":" + strconv.Itoa(port), Handler: handler(cfg.TokenHash, d.ask),
+		Addr: ":" + strconv.Itoa(port), Handler: h,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: replyTimeout + 15*time.Second, IdleTimeout: time.Minute,
 		MaxHeaderBytes: 16 << 10,

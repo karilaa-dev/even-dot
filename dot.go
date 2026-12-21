@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log"
 	"net/http"
@@ -31,13 +33,21 @@ type dot struct {
 	pending      string
 }
 
+func (d *dot) binding() string {
+	id := d.client.Identity
+	digest := sha256.Sum256([]byte(strings.Join([]string{id.Account, id.User, d.room, d.self, d.sender}, "\x00")))
+	return hex.EncodeToString(digest[:])
+}
+
 func connect(ctx context.Context, cfg config, dir string, transport http.RoundTripper) (*dot, error) {
 	client, err := chatgpt.New(cfg.Credentials, transport)
 	if err != nil {
 		return nil, errors.New("invalid ChatGPT credentials; run setup")
 	}
-	client.PersistCredentials = func(creds chatgpt.Credentials) error {
-		return (config{creds, cfg.TokenHash}).save(dir)
+	if cfg.LoginDir == "" {
+		client.PersistCredentials = func(creds chatgpt.Credentials) error {
+			return (config{Credentials: creds, TokenHash: cfg.TokenHash}).save(dir)
+		}
 	}
 	profiles, err := client.Discover(ctx)
 	if err != nil || len(profiles) != 1 {

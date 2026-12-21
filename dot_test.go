@@ -32,7 +32,7 @@ func credentials(lifetime time.Duration) config {
 	claims := fmt.Sprintf(`{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"account","chatgpt_user_id":"me"}}`, time.Now().Add(lifetime).Unix())
 	token := "test." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".unsigned"
 	hash := sha256.Sum256([]byte(rand.Text()))
-	return config{chatgpt.Credentials{AccessToken: token, SessionToken: rand.Text()}, hash[:]}
+	return config{Credentials: chatgpt.Credentials{AccessToken: token, SessionToken: rand.Text()}, TokenHash: hash[:]}
 }
 
 const roomJSON = `{"type":"DM","app_source":"chatgpt:messaging","id":"dm","aeon_id":"primary",

@@ -18,6 +18,8 @@ import (
 type config struct {
 	chatgpt.Credentials
 	TokenHash []byte `json:"token_sha256"`
+	LoginDir  string `json:"login_dir,omitempty"`
+	Binding   string `json:"binding,omitempty"`
 }
 
 // Keep setup, recovery and the server mutually exclusive, including across containers.
@@ -63,11 +65,15 @@ func setup(dir string) error {
 		return errors.New("use a separate random Even connection token of the requested format")
 	}
 	hash := sha256.Sum256([]byte(token))
-	cfg := config{chatgpt.Credentials{AccessToken: access, SessionToken: session}, hash[:]}
+	cfg := config{Credentials: chatgpt.Credentials{AccessToken: access, SessionToken: session}, TokenHash: hash[:]}
 	return cfg.save(dir)
 }
 
 func (c config) valid() bool {
+	if c.LoginDir != "" {
+		return regexp.MustCompile(`^login-[0-9]+$`).MatchString(c.LoginDir) && c.AccessToken == "" && c.SessionToken == "" &&
+			len(c.Binding) == 64 && (len(c.TokenHash) == 0 || len(c.TokenHash) == sha256.Size)
+	}
 	_, err := c.Identity()
 	cookie := http.Cookie{Name: "session", Value: c.SessionToken}
 	return err == nil && c.SessionToken != "" && cookie.Valid() == nil && len(c.TokenHash) == sha256.Size
