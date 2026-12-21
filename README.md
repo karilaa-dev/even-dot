@@ -3,6 +3,8 @@
 Use your existing personal ChatGPT Dot as an [Even AI Custom Agent](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide).
 One instance shares one conversation across all requests. Text only. This is an
 unofficial integration with an undocumented protocol that can change or block access.
+Replies show the text of Markdown links and simple HTML anchors on the glasses.
+Standalone URLs stay visible. The original Dot conversation keeps its links.
 
 ## Private web login
 

@@ -5,6 +5,7 @@
 !config.go
 !dot.go
 !http.go
+!links.go
 !LICENSE
 !NOTICE
 !login.go

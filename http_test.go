@@ -23,7 +23,7 @@ func TestEvenAPI(t *testing.T) {
 		if text != "new" {
 			t.Fatalf("unexpected user text %q", text)
 		}
-		return "answer", nil
+		return "See [answer](https://example.org/results?id=123).", nil
 	})
 	request := func(method, path, auth, agent, body string, status int) string {
 		t.Helper()
@@ -68,7 +68,7 @@ func TestEvenAPI(t *testing.T) {
 	}
 	for _, agent := range []string{"main", ""} {
 		got := request("POST", completions, auth, agent, question, 200)
-		if got != `{"choices":[{"message":{"role":"assistant","content":"answer"}}]}` {
+		if got != `{"choices":[{"message":{"role":"assistant","content":"See answer."}}]}` {
 			t.Fatalf("completion: %s", got)
 		}
 	}

@@ -91,7 +91,7 @@ func handler(hash []byte, ask func(context.Context, string) (string, error)) htt
 		case err != nil || strings.TrimSpace(reply) == "":
 			fail(502, "Dot unavailable")
 		default:
-			out.Encode(map[string]any{"choices": []map[string]message{{"message": {"assistant", reply}}}})
+			out.Encode(map[string]any{"choices": []map[string]message{{"message": {"assistant", linkLabels(reply)}}}})
 		}
 	})
 }
