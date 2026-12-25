@@ -1,0 +1,173 @@
+namespace even_dot
+
+priv const DEVICE_URL: str = "https://auth.openai.com/codex/device"
+priv const INIT: str = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"even_dot","title":"even-dot","version":"1.0.0"}}}"#
+priv const READY: str = r#"{"method":"initialized","params":{}}"#
+priv const START: str = r#"{"id":2,"method":"account/login/start","params":{"type":"chatgptDeviceCode"}}"#
+
+@derive(Copy)
+priv enum Phase { Initialize, Challenge, Approval, Auth, Done }
+
+priv struct LoginRpc {
+    phase: Phase = .Initialize
+    start: bool
+    refresh: bool
+    login_id: str = ""
+    code: str = ""
+    access: str = ""
+}
+
+priv fn valid_code(code: str) -> bool {
+    if code.len() < 6 || code.len() > 24 { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !std.text.is_ascii_upper(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn auth_query(refresh: bool) -> str {
+    "{\"id\":3,\"method\":\"getAuthStatus\",\"params\":{\"includeToken\":true,\"refreshToken\":$refresh}}"
+}
+
+// Accept only the expected response or notification for the current phase.
+// Unrelated notifications can arrive before or between any two responses.
+priv fn advance_rpc(mut rpc: LoginRpc, line: [u8]) -> str fails { Error } {
+    try {
+        let msg = document(line)?
+        if msg.get_field("error")?.is_some() { fail Error.Login }
+        let id = msg.opt_i64("id")?
+        let method = msg.str_or("method", "")?
+        match rpc.phase {
+            .Initialize => {
+                if id != .Some(1) || !method.is_empty() { return "" }
+                let _ = msg.field("result")?
+                if rpc.start {
+                    rpc.phase = .Challenge
+                    return "$READY\n$START"
+                }
+                rpc.phase = .Auth
+                "$READY\n${auth_query(rpc.refresh)}"
+            },
+            .Challenge => {
+                if id != .Some(2) || !method.is_empty() { return "" }
+                let info = msg.field("result")?
+                let login = info.str_or("loginId", "")?
+                let code = info.str_or("userCode", "")?
+                if info.str_or("type", "")? != "chatgptDeviceCode" ||
+                   info.str_or("verificationUrl", "")? != DEVICE_URL || login.is_empty() ||
+                   !valid_code(code) { fail Error.Login }
+                rpc.login_id = move login
+                rpc.code = move code
+                rpc.phase = .Approval
+                ""
+            },
+            .Approval => {
+                if id.is_some() || method != "account/login/completed" { return "" }
+                let params = msg.field("params")?
+                if !params.bool_or("success", false)? || params.str_or("loginId", "")? != rpc.login_id { fail Error.Login }
+                rpc.code = ""
+                rpc.phase = .Auth
+                auth_query(false)
+            },
+            .Auth => {
+                if id != .Some(3) || !method.is_empty() { return "" }
+                let auth = msg.field("result")?
+                let access = auth.str_or("authToken", "")?
+                if auth.str_or("authMethod", "")? != "chatgpt" || access.is_empty() { fail Error.Login }
+                rpc.access = move access
+                rpc.phase = .Done
+                ""
+            },
+            .Done => fail Error.Login,
+        }
+    } catch { _ => fail .Login }
+}
+
+priv fn account_rpc(mut child: std.sys.IoChild, mut rpc: LoginRpc, deadline: u64, progress: str -> bool) -> str
+    needs { std.sys.Clock } fails { Error } {
+    child.write_all("$INIT\n") catch { _ => fail .Login }
+    let buffer = std.bytes.Bytes.new()
+    defer buffer.zeroize()
+    let total: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        if !progress(rpc.code) { fail .Cancelled }
+        let wait = std.num.min(remaining(deadline)?, 200_000_000)
+        let end = std.bytes.find_byte(buffer, scanned, buffer.len(), '\n')
+        if end == buffer.len() {
+            scanned = end
+            let count = child.read_stdout_within(mut buffer, wait) catch {
+                e => {
+                    if e.kind is .TimedOut { continue }
+                    fail .Login
+                }
+            }
+            total += count
+            if count == 0 || total > 4_194_304 { fail .Login }
+            continue
+        }
+        let send = advance_rpc(mut rpc, buffer.view_range(0, end))?
+        buffer.consume(end + 1)
+        scanned = 0
+        if rpc.phase is .Done { return rpc.access.clone() }
+        if !send.is_empty() {
+            child.write_all("$send\n") catch { _ => fail .Login }
+        }
+    }
+}
+
+priv fn codex_command(program: str, home: str, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.cwd = home.clone()
+    cmd.args = ["--listen", "stdio://", "-c", "analytics.enabled=false", "-c", r#"cli_auth_credentials_store="file""#]
+    cmd.env = .Some(["HOME=$home", "CODEX_HOME=$home", "TMPDIR=$home/tmp", "RUST_LOG=off", "PATH=/usr/local/bin:/usr/bin:/bin"])
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+// Each profile is isolated. Never read an auth file or inherit a machine
+// login. The child speaks only the account protocol over private pipes.
+priv fn codex(binary: str, home: str, start: bool, refresh: bool, deadline: u64, progress: str -> bool) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !private_dir(home) { fail .Login }
+    let path = std.sys.Fs.resolve(home) catch { _ => fail .Login }
+    let tmp = std.path.join(path, "tmp")
+    std.sys.Fs.create_dir_mode(tmp, PRIVATE_DIR) catch {
+        e => { if !(e.kind is .Exists) || !private_dir(tmp) { fail .Login } }
+    }
+    if !binary.starts_with("/") { fail .Login }
+    let cmd = codex_command(binary, path, remaining(deadline)?)
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd, pipes) catch { _ => fail .Login }
+    let rpc = LoginRpc { start, refresh }
+    let outcome = try account_rpc(mut child, mut rpc, deadline, progress)
+    child.close_stdin()
+    if outcome.is_ok() {
+        let exited = child.wait_within(2 * SECOND) ?? .None
+        if exited.is_some() {
+            let _ = std.sys.IoChild.close_exit(move child) catch { _ => fail .Login }
+        } else {
+            std.sys.IoChild.abort(move child)
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+    outcome?
+}
+
+priv layer CodexDevice(binary: str): Device needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn token(home: str, refresh: bool, deadline: u64) -> str fails { Error } {
+        read_auth(binary, home, refresh, deadline)?
+    }
+    fn login(home: str, deadline: u64, progress: str -> bool) -> str fails { Error } {
+        codex(binary, home, true, false, deadline, progress)?
+    }
+}
+
+
+priv fn read_auth(binary: str, home: str, refresh: bool, deadline: u64) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    codex(binary, home, false, refresh, deadline, { _ => true })?
+}

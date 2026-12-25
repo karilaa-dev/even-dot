@@ -1,0 +1,185 @@
+namespace even_dot
+
+// Keep the original on-disk encoding. A new, unpaired device profile can have
+// a null digest. Live bearer tokens from Codex never enter this structure.
+@derive(std.Json)
+priv struct Config {
+    access_token: str = ""
+    @std.Json(omit_empty) session_token: str = ""
+    token_sha256: str = ""
+    @std.Json(omit_empty) login_dir: str = ""
+    @std.Json(omit_empty) binding: str = ""
+}
+
+priv struct Identity {
+    account: str
+    user: str
+    account_user: str
+    issued: i64
+    expires: i64
+}
+
+@derive(Copy)
+priv enum Error {
+    Invalid, Storage, Locked, Pending, Timeout, Transport, Provider, Room, Login, Cancelled, Uncertain
+}
+
+priv fn document(bytes: [u8]) -> std.json.Cursor from { bytes } fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(bytes)
+    cursor.skip_value()?
+    if cursor.at_end() { return std.json.Cursor.new(bytes) }
+    fail std.json.Bad { at: cursor.offset(), expected: "one JSON value", found: .Other }
+}
+
+priv fn safe_field(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn valid_session(value: str) -> bool {
+    safe_field(value) && !value.contains(";") && !value.contains("\"") && !value.contains("\\")
+}
+
+// These claims identify the account to request. Discovery and room checks still
+// have to succeed against ChatGPT before that account can send anything.
+priv fn identity(access: str) -> Identity fails { Error } {
+    if !safe_field(access) { fail .Invalid }
+    let parts = access.split(".")
+    if parts.len() != 3 { fail .Invalid }
+    let bytes = std.enc.base64_decode_vec(parts[1], .UrlNoPad) catch { _ => fail .Invalid }
+    let id = try {
+        let claims = document(bytes)?
+        let auth = claims.field("https://api.openai.com/auth")?
+        Identity {
+            account: auth.field("chatgpt_account_id")?.as_str()?
+            user: auth.field("chatgpt_user_id")?.as_str()?
+            account_user: auth.str_or("chatgpt_account_user_id", "")?
+            issued: claims.i64_or("iat", 0)?
+            expires: claims.field("exp")?.as_i64()?
+        }
+    } catch { _ => fail .Invalid }
+    if !safe_field(id.account) || id.user.is_empty() || id.expires == 0 { fail .Invalid }
+    id
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.len() < 32 || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_profile(name: str) -> bool {
+    if !name.starts_with("login-") || name.len() <= 6 { return false }
+    for i in 6..name.len() {
+        if !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn hex_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64 {
+        if !std.text.is_ascii_hexdigit(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn validate_config(cfg: Config) fails { Error } {
+    if !cfg.token_sha256.is_empty() {
+        let bytes = std.enc.base64_decode_vec(cfg.token_sha256, .Standard) catch { _ => fail .Invalid }
+        if bytes.len() != 32 || std.enc.base64_str(bytes, .Standard) != cfg.token_sha256 { fail .Invalid }
+    }
+    if !cfg.login_dir.is_empty() {
+        if !valid_profile(cfg.login_dir) || !hex_digest(cfg.binding) ||
+           !cfg.access_token.is_empty() || !cfg.session_token.is_empty() { fail .Invalid }
+    } else {
+        if cfg.token_sha256.is_empty() || !valid_session(cfg.session_token) { fail .Invalid }
+        let _ = identity(cfg.access_token)?
+    }
+}
+
+priv const PRIVATE_DIR: u32 = 0o700
+priv const PRIVATE_FILE: u32 = 0o600
+
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir && (st.mode.to_u32() & 0o777) == PRIVATE_DIR
+}
+
+priv fn lock_data(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if !private_dir(dir) { fail .Storage }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch { _ => fail .Storage }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { _ => fail .Locked }
+    move fd
+}
+
+priv fn parse_config(bytes: [u8]) -> Config fails { std.json.Bad } {
+    let doc = document(bytes)?
+    Config {
+        access_token: doc.str_or("access_token", "")?
+        session_token: doc.str_or("session_token", "")?
+        token_sha256: doc.str_or("token_sha256", "")?
+        login_dir: doc.str_or("login_dir", "")?
+        binding: doc.str_or("binding", "")?
+    }
+}
+
+priv fn load_config(dir: str) -> Option<Config> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, "config.json")
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail .Storage
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage }
+    if st.kind != .File || (st.mode.to_u32() & 0o777) != PRIVATE_FILE { fail .Storage }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576) catch { _ => fail .Storage }
+    let cfg = parse_config(bytes) catch { _ => fail .Invalid }
+    validate_config(cfg)?
+    .Some(move cfg)
+}
+
+priv fn save_config(dir: str, cfg: Config) needs { std.sys.Fs } fails { Error } {
+    validate_config(cfg)?
+    let staged = std.sys.AtomicFile.create(std.path.join(dir, "config.json"), PRIVATE_FILE) catch { _ => fail .Storage }
+    let data = std.json.encode(cfg)
+    defer data.zeroize()
+    std.sys.AtomicFile.write_all(staged, data) catch {
+        _ => {
+            std.sys.AtomicFile.abort(move staged)
+            fail .Storage
+        }
+    }
+    // After rename, the new file is already live even if directory sync fails.
+    // Do not discard the profile it names or roll back the in-memory token.
+    std.sys.AtomicFile.commit_durable_staged(move staged, .Stable) catch {
+        std.sys.AtomicCommitError.SyncDir { .. } => return,
+        _ => fail .Storage,
+    }
+}
+
+priv fn prompt(label: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let raw = std.sys.Tty.prompt_no_echo(label, 65536) catch { _ => fail .Storage }
+    defer raw.zeroize()
+    raw.to_str() catch { _ => fail .Invalid }
+}
+
+priv fn setup(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, Crypto } fails { Error } {
+    let access = prompt("ChatGPT access token: ")?
+    let session = prompt("ChatGPT session token: ")?
+    let key = prompt("Unique Even connection token (32–128 letters, digits, - or _): ")?
+    defer key.zeroize()
+    if !valid_key(key) || key == access || key == session { fail .Invalid }
+    save_config(dir, Config {
+        access_token: move access, session_token: move session, token_sha256: token_hash(key)
+    })?
+}

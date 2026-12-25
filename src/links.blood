@@ -1,0 +1,134 @@
+namespace even_dot
+
+// Format only the reply delivered to Even. Never fetch a destination.
+priv fn visible_label(text: str) -> str {
+    if text.trim().is_empty() { "Link" } else { text.clone() }
+}
+
+priv fn has_href(tag: str) -> bool {
+    let lower = tag.ascii_lower_str()
+    let at: u64 = 0
+    while at < lower.len() {
+        let pos = lower.find_from("href", at) catch { std.NotFound {} => return false }
+        at = pos + 4
+        if pos > 0 && !std.text.is_ascii_space(lower.byte(pos - 1)) { continue }
+        while at < lower.len() && std.text.is_ascii_space(lower.byte(at)) { at += 1 }
+        if at < lower.len() && lower.byte(at) == '=' { return true }
+    }
+    false
+}
+
+priv fn anchor_labels(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let open = s.find_from("<", pos) catch { std.NotFound {} => break }
+        pos = open + 1
+        if open + 3 >= s.len() || std.text.ascii_lower(s.byte(pos)) != 'a' ||
+           !std.text.is_ascii_space(s.byte(pos + 1)) { continue }
+        let end = std.bytes.find_byte2(s, pos, s.len(), '>', '<')
+        if end >= s.len() { break }
+        pos = end
+        if s.byte(end) != '>' || !has_href(s[open..end]) { continue }
+        let close = s.find_from("<", end + 1) catch { std.NotFound {} => break }
+        pos = close
+        if close + 4 > s.len() || s.byte(close + 1) != '/' || std.text.ascii_lower(s.byte(close + 2)) != 'a' { continue }
+        let stop = close + 3
+        while stop < s.len() && std.text.is_ascii_space(s.byte(stop)) { stop += 1 }
+        if stop >= s.len() || s.byte(stop) != '>' { continue }
+        out.push(s[start..open])
+        out.push(visible_label(html.decode_entities(s[end + 1..close].clone())))
+        start = stop + 1
+        pos = start
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+priv fn destination_end(s: str, from: u64) -> (u64, bool) {
+    let depth: u64 = 1
+    let pos = from
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == '\r' || b == '\n' { return (pos, false) }
+        pos += 1
+        if b == '\\' {
+            if pos < s.len() { pos += 1 }
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return (pos, true) }
+        }
+    }
+    (s.len(), false)
+}
+
+priv fn label_text(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if i < start || s.byte(i) != '\\' || i + 1 >= s.len() { continue }
+        let next = s.byte(i + 1)
+        if next == '[' || next == ']' || next == '\\' {
+            out.push(s[start..i])
+            out.push(s[i + 1..i + 2])
+            start = i + 2
+        }
+    }
+    out.push(s[start..s.len()])
+    visible_label(out)
+}
+
+priv fn link_labels(reply: str) -> str {
+    let s = if reply.contains("<") { anchor_labels(reply) } else { reply.clone() }
+    if !s.contains("](") { return s }
+    let out = ""
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let open = s.find_from("[", pos) catch { std.NotFound {} => break }
+        pos = open + 1
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b == '[' || b == ']' || b == '\n' { break }
+            pos += 1
+            if b == '\\' && pos < s.len() && s.byte(pos) != '\n' { pos += 1 }
+        }
+        if pos + 1 >= s.len() { break }
+        if s.byte(pos) != ']' || s.byte(pos + 1) != '(' { continue }
+        let (end, complete) = destination_end(s, pos + 2)
+        if complete {
+            let image = open > start && s.byte(open - 1) == '!'
+            let before = if image { open - 1 } else { open }
+            out.push(s[start..before])
+            out.push(label_text(s[open + 1..pos]))
+            start = end
+        }
+        pos = end
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+test "format Markdown links and simple anchors, preserving bare URLs and broken links" {
+    for (source, expected) in [
+        ("From [OpenAI](https://example.org/a?b=1&c=2), today.", "From OpenAI, today.")
+        (r#"[Inbox](https://example.org/inbox "Open inbox") and [help](mailto:help@example.org)."#, "Inbox and help.")
+        ("([a guide](https://example.org/a_(b_(c))#intro)).", "(a guide).")
+        (r"[Issue \[2\]](https://example.org/a\)b)", "Issue [2]")
+        ("[Café](https://example.org)\n[東京](https://example.jp)", "Café\n東京")
+        (r#"Read <a href="https://example.org/long">A &amp; B</a>."#, "Read A & B.")
+        ("<A class='a' HREF = 'url'>&#x6771; &eacute;</A >", "東 é")
+        ("[](https://example.org)", "Link")
+        ("![image](url)", "image")
+        ("See https://example.org, [1] (summary).", "See https://example.org, [1] (summary).")
+        ("[unfinished](https://example.org", "[unfinished](https://example.org")
+        ("[unfinished](bar\n[ok](url)", "[unfinished](bar\nok")
+        ("[[nested](link)]", "[nested]")
+        ("[abc\\東京](url)", "abc\\東京")
+    ] {
+        assert link_labels(source) == expected
+    }
+}

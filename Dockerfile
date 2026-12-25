@@ -10,18 +10,48 @@ RUN set -eu; case "$TARGETARCH" in \
     echo "$sha  /server.tar.gz" | sha256sum -c -; \
     tar -xzf /server.tar.gz "$name"; mv "$name" /codex-app-server
 
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS compiler
+ARG BUILDARCH
+ENV PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates clang curl git libcurl4-openssl-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; case "$BUILDARCH" in \
+      amd64) arch=x86_64; sha=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
+      arm64) arch=arm64; sha=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
+      *) exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$arch.tar.gz" -o /blood.tar.gz; \
+    echo "$sha  /blood.tar.gz" | sha256sum -c -; \
+    mkdir /opt/blood; tar -xzf /blood.tar.gz -C /opt/blood; rm /blood.tar.gz; blood --version
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download && go mod verify
-COPY *.go login.html login.js ./
-ARG TARGETOS
-ARG TARGETARCH
-RUN GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /even-dot . \
-    && test -s /etc/ssl/certs/ca-certificates.crt && mkdir -m 0700 /data
+COPY package.blood package.lock ./
+RUN blood pkg fetch
+ENV BLOOD_OFFLINE=1
 
-FROM scratch
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+FROM compiler AS test
+RUN apt-get update && apt-get install -y --no-install-recommends libclang-rt-19-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY src/ src/
+RUN --network=none blood check && blood lint && blood test && blood test --tsan --timeout 30
+
+FROM compiler AS build
+ARG BUILDARCH
+ARG TARGETARCH
+# Cross-compile with the build machine's Blood compiler and target libraries.
+RUN set -eu; if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+      case "$TARGETARCH" in amd64) cross=x86-64 ;; arm64) cross=aarch64 ;; *) exit 1 ;; esac; \
+      dpkg --add-architecture "$TARGETARCH"; apt-get update; \
+      apt-get install -y --no-install-recommends "gcc-$cross-linux-gnu" \
+        "libcurl4-openssl-dev:$TARGETARCH" "libssl-dev:$TARGETARCH"; \
+    fi
+COPY src/ src/
+RUN --network=none set -eu; case "$TARGETARCH" in amd64) target=linux-x64 ;; arm64) target=linux-arm64 ;; *) exit 1 ;; esac; \
+    blood build --release --target "$target" -o /even-dot; mkdir -m 0700 /data
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=build /even-dot /even-dot
 COPY --from=build --chown=10001:10001 --chmod=0700 /data /data
 COPY LICENSE NOTICE /licenses/

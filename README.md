@@ -17,11 +17,12 @@ Dot endpoints. Only use a server you trust with broader account access.
 
 1. Select your primary Dot in ChatGPT. Open the private HTTPS site on a device
    owned by the configured Tailscale user. Choose **Sign in with ChatGPT**.
-2. Copy the one-time code, select **Continue on OpenAI**, and approve Codex
+2. Select and copy the one-time code, choose **Continue on OpenAI**, and approve Codex
    on `auth.openai.com` using the same ChatGPT account. If prompted, enable
    device-code sign-in in ChatGPT security settings. Never share the code.
 3. Return to the tab. Once the server verifies your Dot, select **Create
-   connection token**. Save it immediately. Replacing it invalidates the old token.
+   connection token**. Select and copy it immediately. The page shows it once.
+   Replacing it invalidates the old token.
 4. In **Even AI → Settings → Agent configuration → Custom agent**, use a unique
    name, the full URL shown on the page and the Even connection token. Save
    checks the model list. Select the agent to start chatting.
@@ -44,6 +45,10 @@ The proxy must strip and set `Tailscale-User-Login`. Only trust a proxy IP
 that untrusted clients cannot use. Keep the origin off the LAN and the public
 internet. Tagged clients lack user identity and cannot manage login.
 The Even API still requires its own token.
+
+Blood renders the setup page on the server. The page refreshes while sign-in
+is pending. It uses standard HTML forms and selectable fields, so it works
+with JavaScript disabled.
 
 The Docker image includes the pinned Codex app-server. It runs over stdio
 only for sign-in and renewal, with a dedicated profile under `/data/login-*`.
@@ -107,7 +112,7 @@ with the command below, then start it again. This does not resend anything.
 docker run --rm --network none -v /mnt/user/appdata/even-dot:/data ghcr.io/karilaa-dev/even-dot:latest resume
 ```
 
-## API and development
+## Even API
 
 Both routes require `Authorization: Bearer <connection-token>`.
 
@@ -116,11 +121,58 @@ Both routes require `Authorization: Bearer <connection-token>`.
   `x-openclaw-agent-id: main` and up to 64 KiB of JSON. Only the latest
   `user` text is forwarded. The non-streaming reply is in `choices[0].message.content`.
 
-Build with Go 1.27 using `go build .` or `docker build -t even-dot .`.
-Run `go test -race ./...` and `go vet ./...` offline after downloading modules.
-The binary accepts `DATA_DIR` (default `/data`, mode 0700) and `PORT` (default `8080`).
-For a native web login build, install `codex-app-server` 0.177.1 on PATH.
-The Docker image bundles it under the [Apache 2.0 license](licenses/codex-LICENSE).
+## Building and testing
 
-[AGPL-3.0](LICENSE). Uses [Beeper's ChatGPT Dots client](https://github.com/beeper/chatgpt-dots/tree/99a7e1d463cb3c085724a76e57cd207b110818c9/pkg/chatgpt),
-copyright © 2026 Beeper. See [NOTICE](NOTICE) for dependency licenses.
+The application and its tests use [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
+[package.blood](package.blood) selects the toolchain and [package.lock](package.lock)
+pins the matching HTTP and HTML packages. The supported targets are 64-bit Linux
+on x86-64 and ARM64 with glibc.
+
+Blood is [pre-alpha](https://github.com/anomalyco/blood/blob/v0.0.23/README.md).
+This bridge uses the system libcurl for verified HTTPS and WebSockets, and
+OpenSSL for SHA-256 and constant-time comparisons. Keep the compiler and
+package pins together when updating.
+
+### Docker
+
+Run the test stage and build the image from the repository root.
+
+```sh
+docker build --target test .
+docker build -t even-dot .
+```
+
+The build checks the compiler and Codex downloads against pinned SHA-256
+checksums. Tests use synthetic accounts, temporary storage and loopback HTTP
+and WebSocket servers. The Docker test stage runs the suite both normally and
+under ThreadSanitizer without an external network.
+
+### Native Linux
+
+Install Blood 0.0.23, Git, Clang, the OpenSSL development files and a
+WebSocket-enabled libcurl with its development files. On Debian 13 the
+system packages are `git clang ca-certificates libcurl4-openssl-dev libssl-dev`.
+
+```sh
+blood --version
+blood pkg fetch
+blood check
+blood lint
+blood test
+BLOOD_CPU=generic blood build --release -o even-dot
+```
+
+The binary accepts `DATA_DIR` (default `/data`, mode 0700) and `PORT` (default
+`8080`). Run `./even-dot setup` in a terminal for manual setup or start
+`./even-dot` with the private web login settings above. Device login and
+renewal also require `codex-app-server` 0.177.1 on `PATH`. The Docker image
+includes it under the [Apache 2.0 license](licenses/codex-LICENSE).
+
+Existing private data directories retain the same configuration format,
+profile names, connection-token hashes and pending markers. Stop the running
+instance before switching binaries. A saved manual configuration continues
+using manual credentials even when the web login variables are set.
+
+[AGPL-3.0](LICENSE). The Dots protocol implementation is adapted from
+[Beeper’s ChatGPT Dots client](https://github.com/beeper/chatgpt-dots/tree/99a7e1d463cb3c085724a76e57cd207b110818c9/pkg/chatgpt),
+copyright © 2026 Beeper. See [NOTICE](NOTICE) for attribution and licenses.

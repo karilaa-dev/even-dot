@@ -1,0 +1,47 @@
+namespace even_dot
+
+// No provider account is involved. This exercises the actual libcurl ABI,
+// JSON body, forwarded headers, response status and redirect policy.
+test "transport posts to loopback once and refuses redirects" {
+    provide { std.sys.Host, std.sys.Threads.Live, Curl, LiveRemote } {
+        assert Curl.global_init(3) == 0
+        defer Curl.global_cleanup()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let worker = std.sys.Thread.spawn(move listener) { move sock =>
+            defer std.sys.Net.close_quiet(move sock)
+            let peer = std.sys.Net.accept(sock) catch { std.sys.IoError { .. } => return false }
+            defer std.sys.Net.close_quiet(move peer)
+            let data = std.bytes.Bytes.new()
+            while data.len() < 8192 {
+                let count = std.sys.Net.recv_upto(peer, mut data, 8192) catch { std.sys.IoError { .. } => return false }
+                if count == 0 { return false }
+                let request = data.to_str() ?? ""
+                if request.ends_with("\r\n\r\n{\"hello\":true}") {
+                    let reply = "HTTP/1.1 302 Found\r\nLocation: /wrong\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    std.sys.Net.send(peer, reply) catch { std.sys.IoError { .. } => return false }
+                    return request.starts_with("POST /test HTTP/1.1") && request.contains("X-Test: yes\r\n")
+                }
+            }
+            false
+        }
+        let thread = match move worker {
+            .Ok(t) => move t,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move e.arg)
+                fail e.error
+            },
+        }
+        let response = try Remote.exchange(Outgoing {
+            url: "http://127.0.0.1:$port/test", headers: ["X-Test: yes"], body: "{\"hello\":true}"
+        }, 2000)
+        assert std.sys.Thread.join(move thread)
+        let result = response?
+        assert result.status == 302 && result.body == "{}"
+    }
+}

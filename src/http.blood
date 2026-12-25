@@ -1,0 +1,157 @@
+namespace even_dot
+
+@derive(Copy)
+priv struct Rejected { status: u16 }
+
+// Never derive the proxy identity from a forwarded header. Linux may report
+// an IPv4 peer as an IPv4-mapped IPv6 address on a dual-stack listener.
+priv fn peer_address(socket: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    let _ = std.os.Libc.getpeername(socket.borrow().raw_fd(), mut addr, mut len)?
+    let ip = std.os.sockaddr_decode(addr, len.len)?.ip()
+    if ip is .V6(v6) {
+        if v6.hi == 0 && (v6.lo >> 32) == 65535 {
+            return std.sys.Ipv4Addr.from_bits((v6.lo & 0xffff_ffff).to_u32()).text()
+        }
+    }
+    ip.text()
+}
+
+priv fn request_head(rx: std.bytes.Bytes, head: http.RequestHead, peer: str) -> Request fails { Rejected } {
+    // Blood's parser has already validated framing and the header block.
+    // Keep duplicates so access checks can reject ambiguous values.
+    let target = http.target(rx, head)
+    if !target.starts_with("/") { fail Rejected { status: 400 } }
+    let req = Request {
+        method: head.method, path: http.path(rx, head), query: target.contains("?"), peer: peer.clone()
+    }
+    let lines = std.text.from_utf8_slice(rx.view_span(head.headers)) catch { _ => fail Rejected { status: 400 } }
+    for line in lines.split("\r\n") {
+        if line.is_empty() { continue }
+        let field = line.split_once(":") catch { _ => fail Rejected { status: 400 } }
+        let value = field.after.trim_bytes { b => b == ' ' || b == '\t' }
+        req.headers.push((field.before, move value))
+    }
+    req
+}
+
+priv fn ready(socket: std.os.Fd, event: i16, deadline: u64)
+    needs { std.os.Libc, std.sys.Clock } fails { Rejected } {
+    loop {
+        let ns = remaining(deadline) catch { _ => fail Rejected { status: 408 } }
+        let ms = (ns + 999_999) / 1_000_000
+        let ok = poll_socket(socket.borrow().raw_fd(), event, ms.to_i32()) catch { _ => fail Rejected { status: 0 } }
+        if ok { return }
+    }
+}
+
+priv fn receive(socket: std.os.Fd, mut rx: std.bytes.Bytes, deadline: u64)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { Rejected } {
+    loop {
+        ready(socket, std.os.POLLIN, deadline)?
+        let count = std.sys.Net.recv_upto(socket, mut rx, 16384) catch {
+            e => {
+                if e.kind is .WouldBlock || e.kind.is_interrupted() { continue }
+                fail Rejected { status: 0 }
+            }
+        }
+        if count == 0 { fail Rejected { status: 0 } }
+        return
+    }
+}
+
+priv fn write_all(socket: std.os.Fd, tx: std.bytes.Bytes, deadline: u64)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { Rejected } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        ready(socket, std.os.POLLOUT, deadline)?
+        let count = std.sys.Net.send_from(socket, tx, sent) catch {
+            e => {
+                if e.kind is .WouldBlock || e.kind.is_interrupted() { continue }
+                fail Rejected { status: 0 }
+            }
+        }
+        if count == 0 { fail Rejected { status: 0 } }
+        sent += count
+    }
+}
+
+priv fn read_request(socket: std.os.Fd, start: u64) -> Request
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { Rejected } {
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let limits = http.ConnLimits { max_head: 16384, max_headers: 256, max_body: MAX_BODY }
+    let (head, end) = loop {
+        receive(socket, mut rx, start + 5 * SECOND)?
+        match http.next_head(rx, mut scanned, limits) {
+            .More => continue,
+            .Refused { status, .. } => fail Rejected { status },
+            .Whole { head, end } => break (head, end),
+        }
+    }
+    let peer = peer_address(socket) ?? ""
+    let req = request_head(rx, head, peer)?
+    if head.content_length > MAX_BODY {
+        req.oversized = true
+        return req
+    }
+    let deadline = start + 10 * SECOND
+    if head.expect_continue && rx.len() == end && (head.chunked || head.content_length > 0) {
+        let interim = std.bytes.Bytes.new()
+        interim.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        write_all(socket, interim, deadline)?
+    }
+    if head.chunked {
+        let decoder = http.ChunkedDecoder.new()
+        let body = std.bytes.Bytes.new()
+        let offset = end
+        let wire: u64 = 0
+        loop {
+            wire += rx.len() - offset
+            if wire > 1_048_576 { fail Rejected { status: 413 } }
+            let _ = decoder.feed_bounded(rx.view_range(offset, rx.len()), mut body, MAX_BODY) catch {
+                http.BodyTooLarge { .. } => {
+                    req.oversized = true
+                    return req
+                },
+                _ => fail Rejected { status: 400 },
+            }
+            if decoder.is_done() { break }
+            rx.clear()
+            offset = 0
+            receive(socket, mut rx, deadline)?
+        }
+        req.body = body.to_str() catch { _ => fail Rejected { status: 400 } }
+    } else {
+        while rx.len() - end < head.content_length { receive(socket, mut rx, deadline)? }
+        req.body = std.text.from_utf8_slice(rx.view_range(end, end + head.content_length)) catch {
+            _ => fail Rejected { status: 400 },
+        }
+    }
+    req
+}
+
+// Serve one request per connection, with the socket deadline independent of
+// Dot delivery. A disconnected phone cannot cancel a send already in progress.
+priv fn handle(socket: std.os.Fd, state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>)
+    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
+    let start = std.sys.Clock.now()
+    std.sys.Net.set_nonblocking(socket, true) catch { std.sys.IoError { .. } => return }
+    let head_only = false
+    let response = match try read_request(socket, start) {
+        .Ok(req) => {
+            head_only = req.method is .Head
+            route(state, client, req)
+        },
+        .Err(err) => {
+            if err.status == 0 { return }
+            api_error(err.status, "invalid HTTP request")
+        },
+    }
+    let tx = std.bytes.Bytes.new()
+    let date = http.DateCache.new()
+    let mode: http.BodyMode = if head_only { .HeadOnly } else { .Full }
+    http.write_response(mut tx, move response, date.header(std.sys.Clock.wall()), true, mode)
+    write_all(socket, tx, start + 60 * SECOND) catch { Rejected { .. } => return }
+}

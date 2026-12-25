@@ -1,0 +1,215 @@
+namespace even_dot
+
+priv const LOGIN_TIMEOUT: u64 = 900 * SECOND
+priv const LOGIN_ERROR: str = "ChatGPT login failed or expired. Check device-code sign-in in ChatGPT security settings and try again."
+priv const ROOM_ERROR: str = "Could not verify the same private Dot and account. Check your primary Dot in ChatGPT."
+priv const VERIFY_ERROR: str = "Could not verify or save the Dot. Check that you have a primary Dot, network access and writable private storage."
+priv const RECONNECT_ERROR: str = "Could not reconnect to the saved Dot. Check connectivity or sign in again with the same account."
+
+priv struct Web {
+    host: str = ""
+    proxy: str = ""
+    owner: str = ""
+}
+
+priv fn settings(host: str, proxy: str, owner: str) -> Web fails { Error } {
+    if host.is_empty() && proxy.is_empty() && owner.is_empty() { return Web {} }
+    if host.is_empty() || !hex_digest(owner) || owner != owner.ascii_lower_str() { fail .Invalid }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' { fail .Invalid }
+    }
+    let ip = std.sys.IpAddr.parse(proxy) catch { _ => fail .Invalid }
+    Web { host: host.clone(), proxy: ip.text(), owner: owner.clone() }
+}
+
+@derive(std.Json)
+priv struct LoginStatus {
+    busy: bool = false
+    @std.Json(omit_empty) code: str = ""
+    @std.Json(omit_empty) error: str = ""
+    connected: bool = false
+    paired: bool = false
+}
+
+priv struct Portal {
+    dir: str
+    web: Web = Web {}
+    cfg: Config = Config {}
+    active: Option<Dot> = .None
+    status: LoginStatus = LoginStatus {}
+    csrf: str = ""
+    cancelled: bool = false
+    in_turn: bool = false
+    stopping: bool = false
+    login_deadline: u64 = 0
+}
+
+priv struct Connection {
+    client: Client
+    dot: Dot
+}
+
+priv fn random_key() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(24) catch { _ => fail .Storage }
+    defer bytes.zeroize()
+    std.enc.hex_str(bytes)
+}
+
+priv fn verified(dir: str, cfg: Config, access: str, deadline: u64) -> Connection
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
+    let client = Shared.new_mutex(new_client(dir, cfg, access)?)
+    defer Shared.release_mutex(move client)
+    let dot = connect(client, deadline)?
+    let snapshot = Shared.with_mutex(client) { mut value => value.clone() }
+    if !cfg.login_dir.is_empty() { snapshot.cfg.binding = binding(dot, snapshot.id) }
+    Connection { client: move snapshot, dot: move dot }
+}
+
+priv fn activate(mut p: Portal, connection: Connection) {
+    p.active = .Some(connection.dot.clone())
+    p.cfg = connection.client.cfg.clone()
+    p.status = LoginStatus { connected: true, paired: !p.cfg.token_sha256.is_empty() }
+}
+
+priv fn reconnect(dir: str, cfg: Config) -> Connection
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
+    let deadline = std.sys.Clock.now() + REPLY_TIMEOUT
+    let access = if cfg.login_dir.is_empty() {
+        cfg.access_token.clone()
+    } else {
+        let home = std.path.join(dir, cfg.login_dir)
+        if !private_dir(home) { fail .Login }
+        Device.token(home, false, deadline)?
+    }
+    verified(dir, cfg, access, deadline)?
+}
+
+// Web setup is opt-in and must never take over an existing manual instance.
+priv fn startup(dir: str, web: Web) -> (Portal, Client)
+    needs { Remote, Device, std.sys.Random, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
+    let portal = Portal { dir: dir.clone(), web: web.clone() }
+    let cfg = load_config(dir)?
+    if cfg is .Some(saved) {
+        if saved.login_dir.is_empty() { portal.web = Web {} }
+        portal.cfg = saved.clone()
+    } else if web.host.is_empty() {
+        fail .Invalid
+    }
+    if !portal.web.host.is_empty() { portal.csrf = random_key()? }
+    if cfg is .Some(saved) {
+        match try reconnect(dir, saved) {
+            .Ok(connection) => {
+                activate(mut portal, connection)
+                return (move portal, connection.client)
+            },
+            .Err(e) => {
+                if portal.web.host.is_empty() { fail e }
+                portal.status.error = RECONNECT_ERROR
+            },
+        }
+    }
+    let idle = Client {
+        dir: dir.clone(), cfg: Config {}, access: "",
+        id: Identity { account: "", user: "", account_user: "", issued: 0, expires: 0 }
+    }
+    (move portal, move idle)
+}
+
+priv fn create_profile(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(8) catch { _ => fail .Storage }
+    let number: u64 = 0
+    for b in raw { number = (number << 8) | b.to_u64() }
+    let profile = "login-$number"
+    std.sys.Fs.create_dir_mode(std.path.join(dir, profile), PRIVATE_DIR) catch { _ => fail .Storage }
+    profile
+}
+
+priv fn discard_profile(dir: str, profile: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !valid_profile(profile) { return }
+    std.sys.Fs.remove_tree(std.path.join(dir, profile)) catch {
+        _ => std.sys.Stdio.eprintln("Could not remove an unused login profile. Check private storage."),
+    }
+}
+
+priv fn issue_token(mut p: Portal) -> str needs { std.sys.Random, std.sys.Fs, Crypto } fails { Error } {
+    if p.status.busy || p.active.is_none() || p.cfg.login_dir.is_empty() { fail .Pending }
+    let key = random_key()?
+    let cfg = p.cfg.clone()
+    cfg.token_sha256 = token_hash(key)
+    save_config(p.dir, cfg)?
+    p.cfg = move cfg
+    p.status.paired = true
+    key
+}
+
+priv fn login_allowed(p: Portal) -> bool {
+    p.status.busy && !p.cancelled && !p.stopping
+}
+
+priv fn sign_in(state: Shared<Mutex<Portal>>, dir: str, cfg: Config, deadline: u64) -> Connection
+    needs { Remote, Device, std.sys.Clock, std.sys.Fs, Crypto } fails { Error } {
+    let home = std.path.join(dir, cfg.login_dir)
+    let access = Device.login(home, deadline, { code =>
+        Shared.with_mutex(state) { mut p =>
+            if login_allowed(p) { p.status.code = code.clone() }
+            login_allowed(p)
+        }
+    })?
+    if !(Shared.with_mutex(state) { mut p => login_allowed(p) }) { fail .Cancelled }
+    verified(dir, cfg, access, deadline)?
+}
+
+priv fn install_profile(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, connection: Connection, deadline: u64)
+    needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    // Do not replace a profile under an in-flight turn. Lock order is always
+    // portal then client. The watcher only needs the client during renewal.
+    loop {
+        let _ = remaining(deadline)?
+        let installed = Shared.with_mutex(state) { mut p =>
+            if !login_allowed(p) { fail Error.Cancelled }
+            if p.in_turn {
+                false
+            } else {
+                save_config(p.dir, connection.client.cfg)?
+                Shared.with_mutex(client) { mut c => c = connection.client.clone() }
+                activate(mut p, connection)
+                true
+            }
+        }
+        if installed { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn login_attempt(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, dir: str, previous: Config, deadline: u64)
+    needs { Remote, Device, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Crypto } fails { Error } {
+    let profile = create_profile(dir)?
+    errdefer discard_profile(dir, profile)
+    let cfg = previous.clone()
+    cfg.login_dir = profile.clone()
+    let connection = sign_in(state, dir, cfg, deadline)?
+    install_profile(state, client, connection, deadline)?
+    discard_profile(dir, previous.login_dir)
+}
+
+priv fn run_login(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>)
+    needs { Remote, Device, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Crypto } {
+    let (dir, cfg, deadline) = Shared.with_mutex(state) { mut p => (p.dir.clone(), p.cfg.clone(), p.login_deadline) }
+    login_attempt(state, client, dir, cfg, deadline) catch {
+        err => {
+            Shared.with_mutex(state) { mut p =>
+                p.status.busy = false
+                p.status.code = ""
+                p.status.error = if p.cancelled || p.stopping { "" } else {
+                    match err {
+                        .Cancelled => "",
+                        .Room => ROOM_ERROR,
+                        .Login | .Timeout => LOGIN_ERROR,
+                        _ => VERIFY_ERROR,
+                    }
+                }
+            }
+        },
+    }
+}

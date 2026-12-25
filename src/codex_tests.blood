@@ -1,0 +1,50 @@
+namespace even_dot
+
+priv const INITIALIZED: str = r#"{"id":1,"result":{}}"#
+priv const CHALLENGE: str = r#"{"id":2,"result":{"type":"chatgptDeviceCode","verificationUrl":"https://auth.openai.com/codex/device","userCode":"AAAA-1111","loginId":"login-id"}}"#
+priv const APPROVED: str = r#"{"method":"account/login/completed","params":{"success":true,"loginId":"login-id"}}"#
+priv const AUTH_RESULT: str = r#"{"id":3,"result":{"authMethod":"chatgpt","authToken":"synthetic"}}"#
+
+test "stdio account protocol verifies each device challenge before showing it" {
+    let rpc = LoginRpc { start: true, refresh: false }
+    let start = advance_rpc(mut rpc, INITIALIZED)?
+    assert start == "$READY\n$START"
+    assert advance_rpc(mut rpc, r#"{"method":"account/updated","params":{}}"#)?.is_empty()
+    for invalid in [
+        CHALLENGE.replace("auth.openai.com", "other.invalid")
+        CHALLENGE.replace("login-id", "")
+        CHALLENGE.replace("AAAA-1111", "<bad>")
+        CHALLENGE.replace("chatgptDeviceCode", "chatgpt")
+        r#"{"id":2,"error":{"message":"private detail"}}"#
+    ] {
+        let attempt = rpc.clone()
+        assert (try advance_rpc(mut attempt, invalid)).is_err()
+        assert attempt.code.is_empty()
+    }
+    assert advance_rpc(mut rpc, CHALLENGE)?.is_empty()
+    assert rpc.code == "AAAA-1111"
+    for invalid in [APPROVED.replace("true", "false"), APPROVED.replace("login-id", "other")] {
+        let attempt = rpc.clone()
+        assert (try advance_rpc(mut attempt, invalid)).is_err()
+    }
+    assert advance_rpc(mut rpc, APPROVED)? == auth_query(false)
+    assert rpc.code.is_empty()
+    let wrong = rpc.clone()
+    assert (try advance_rpc(mut wrong, AUTH_RESULT.replace("chatgpt", "apikey"))).is_err()
+    assert advance_rpc(mut rpc, AUTH_RESULT)?.is_empty()
+    assert rpc.phase is .Done && rpc.access == "synthetic"
+}
+
+test "refresh uses only getAuthStatus and an isolated environment" {
+    let rpc = LoginRpc { start: false, refresh: true }
+    let output = advance_rpc(mut rpc, INITIALIZED)?
+    assert output.contains("\"refreshToken\":true") && output.contains("\"includeToken\":true")
+    assert !output.contains("login/start")
+    let _ = advance_rpc(mut rpc, AUTH_RESULT)?
+    assert rpc.access == "synthetic"
+    let cmd = codex_command("/usr/local/bin/codex-app-server", "/data/login-77", SECOND)
+    let vars = cmd.env.unwrap_or([])
+    assert vars.len() == 5 && vars.contains("CODEX_HOME=/data/login-77")
+    assert vars.contains("HOME=/data/login-77") && vars.contains("RUST_LOG=off")
+    assert cmd.cwd == "/data/login-77" && cmd.args.contains("stdio://")
+}

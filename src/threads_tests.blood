@@ -1,0 +1,113 @@
+namespace even_dot
+
+priv struct TestWorker {
+    state: Shared<Mutex<Portal>>
+    client: Shared<Mutex<Client>>
+    fixture: Shared<Mutex<Fixture>>
+    shared: Shared<Channels>
+}
+
+priv fn release_test_worker(move w: TestWorker) needs { std.sys.Net } {
+    let TestWorker { state, client, fixture, shared } = move w
+    Shared.release_mutex(move state)
+    Shared.release_mutex(move client)
+    Shared.release_mutex(move fixture)
+    release_channels(move shared)
+}
+
+priv fn test_connection(w: TestWorker, queues: Channels)
+    needs { std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
+    provide { FakeRemote(w.fixture), FakeDevice(w.fixture), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
+        let fd = queues.sockets.recv() catch { std.sync.ChannelClosed {} => return }
+        defer std.sys.Net.close_quiet(move fd)
+        handle(fd, w.state, w.client)
+    }
+}
+
+// The first read has already happened when we send the signal. Closing the
+// phone in between must not release the in-flight reservation.
+priv fn first_read(w: TestWorker) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + SECOND
+    while (Shared.with_mutex(w.fixture) { mut f => f.reads }) == 0 {
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    true
+}
+
+priv fn exercise_busy_turn(w: TestWorker, queues: Channels) -> bool
+    needs { std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
+    provide { FakeRemote(w.fixture), FakeDevice(w.fixture), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
+        let req = model_request("key")
+        let models = route(w.state, w.client, req)
+        req.method = .Post
+        req.path = COMPLETIONS
+        req.body = QUESTION.replace("new", "hello")
+        let busy = route(w.state, w.client, req)
+        let subscribed = true
+        let notification = try receive_signals(mut subscribed, ADDED, "dm")
+        models.status == 200 && busy.status == 409 && notification.is_ok()
+    }
+}
+
+test "an accepted turn survives a phone disconnect, remains exclusive and wakes on a signal" {
+    provide { std.sys.Host, std.sys.Threads.Live, Crypto, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture { empty_reads: 1 })
+        defer Shared.release_mutex(move f)
+        save_config(temp.path(), manual_config())?
+        let (p, c) = provide { FakeRemote(f), FakeDevice(f) } { startup(temp.path(), Web {})? }
+        let w = TestWorker { state: Shared.new_mutex(move p), client: Shared.new_mutex(move c),
+            fixture: f.share(), shared: Shared.new(channels()) }
+        defer release_test_worker(move w)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let phone = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        let body = QUESTION.replace("new", "hello")
+        let wire = "POST $COMPLETIONS HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        std.sys.Net.send(phone, wire) catch {
+            e => {
+                std.sys.Net.close_quiet(move phone)
+                fail e
+            }
+        }
+        let queued = Shared.with<Channels, bool>(w.shared) { q =>
+            let .Ok(peer) = (try std.sys.Net.accept(listener)) else { return false }
+            match q.sockets.try_send(move peer) {
+                .Ok(_) => true,
+                .Err(.Full(socket)) => {
+                    std.sys.Net.close_quiet(move socket)
+                    false
+                },
+                .Err(.Closed(socket)) => {
+                    std.sys.Net.close_quiet(move socket)
+                    false
+                },
+            }
+        }
+        assert queued
+        let arg = TestWorker { state: w.state.share(), client: w.client.share(), fixture: f.share(), shared: w.shared.share() }
+        let start = std.sys.Clock.now()
+        let thread = std.sys.Thread.spawn(move arg) { move worker =>
+            defer release_test_worker(move worker)
+            Shared.with<Channels, ()>(worker.shared) { q => test_connection(worker, q) }
+        }
+        match move thread {
+            .Ok(t) => {
+                let waiting = first_read(w)
+                std.sys.Net.close_quiet(move phone)
+                let ok = Shared.with<Channels, bool>(w.shared) { q => exercise_busy_turn(w, q) }
+                std.sys.Thread.join(move t)
+                assert waiting && ok && std.sys.Clock.now() - start < POLL_INTERVAL
+            },
+            .Err(e) => {
+                std.sys.Net.close_quiet(move phone)
+                release_test_worker(move e.arg)
+                fail e.error
+            },
+        }
+        assert !std.sys.Fs.exists(temp.join("pending")?)?
+        assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 2)
+    }
+}

@@ -1,0 +1,109 @@
+namespace even_dot
+
+test "fallback poll completes one turn and clears its reservation" {
+    provide { std.sys.Host, Crypto, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let cfg = manual_config()
+        let state = Shared.new_mutex(Fixture { empty_reads: 1 })
+        defer Shared.release_mutex(move state)
+        let client = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
+        defer Shared.release_mutex(move client)
+        provide { FakeRemote(state), FakeDevice(state), std.sys.Clock.Test, PollOnly } {
+            let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
+            let start = std.sys.Clock.now()
+            assert ask(client, dot, dir, "hello")? == "hi"
+            assert std.sys.Clock.now() - start == POLL_INTERVAL
+        }
+        assert !std.sys.Fs.exists(temp.join("pending")?)?
+        let f = Shared.with_mutex(state) { mut value => value.clone() }
+        assert f.sends == 1 && f.reads == 2
+    }
+}
+
+test "unknown sends, mismatched acknowledgements and timeouts block retries across restarts" {
+    provide { std.sys.Host, Crypto, std.os.Libc } {
+        for scenario in 0..3 {
+            let temp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let cfg = manual_config()
+            let state = Shared.new_mutex(Fixture { lose_send: scenario == 0, bad_ack: scenario == 1, page: "{}" })
+            defer Shared.release_mutex(move state)
+            let client = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
+            defer Shared.release_mutex(move client)
+            provide { FakeRemote(state), FakeDevice(state), std.sys.Clock.Test, PollOnly } {
+                let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
+                let start = std.sys.Clock.now()
+                let result = try ask(client, dot, dir, "hello")
+                if scenario == 2 {
+                    assert result is .Err(Error.Timeout)
+                    assert std.sys.Clock.now() - start == REPLY_TIMEOUT
+                } else {
+                    assert result is .Err(Error.Uncertain)
+                }
+                let restarted = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
+                defer Shared.release_mutex(move restarted)
+                let next = connect(restarted, std.sys.Clock.now() + 10 * SECOND)?
+                assert (try ask(restarted, next, dir, "hello")) is .Err(Error.Pending)
+            }
+            let f = Shared.with_mutex(state) { mut value => value.clone() }
+            assert f.sends == 1
+            if scenario == 2 { assert f.reads == 30 } else { assert f.reads == 0 }
+            assert private_dir(temp.join("pending")?)
+        }
+    }
+}
+
+test "only an explicit 401 retries a send and the retry keeps both identifiers" {
+    provide { std.sys.Host, Crypto, std.os.Libc, PollOnly } {
+        for status in [401u64, 503] {
+            let temp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let cfg = manual_config()
+            let state = Shared.new_mutex(Fixture {})
+            defer Shared.release_mutex(move state)
+            let client = Shared.new_mutex(new_client(temp.path(), cfg, cfg.access_token)?)
+            defer Shared.release_mutex(move client)
+            provide { FakeRemote(state), FakeDevice(state) } {
+                let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
+                Shared.with_mutex(state) { mut f => f.status_once = status }
+                let result = try ask(client, dot, temp.path(), "hello")
+                let calls = Shared.with_mutex(state) { mut f => f.calls.clone() }
+                let first = calls[3]
+                assert first.url == "$API/messaging/rooms/dm/messages" && !first.body.is_empty()
+                if status == 401 {
+                    assert result? == "hi"
+                    assert calls.len() == 7 && calls[4].url == SESSION_URL
+                    assert calls[5].url == first.url && calls[5].body == first.body
+                    assert !std.sys.Fs.exists(temp.join("pending")?)?
+                } else {
+                    assert result is .Err(Error.Uncertain)
+                    assert calls.len() == 4 && private_dir(temp.join("pending")?)
+                }
+            }
+        }
+    }
+}
+
+test "a closed signal channel interrupts the wait without repeating a read or clearing pending" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    std.sync.Channel.close(queue)
+    provide { std.sys.Host, Crypto, std.os.Libc, SignalQueue(queue) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cfg = manual_config()
+        let f = Shared.new_mutex(Fixture { empty_reads: 1 })
+        defer Shared.release_mutex(move f)
+        let client = Shared.new_mutex(new_client(temp.path(), cfg, cfg.access_token)?)
+        defer Shared.release_mutex(move client)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
+            assert (try ask(client, dot, temp.path(), "hello")) is .Err(Error.Uncertain)
+            assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 1)
+            assert private_dir(temp.join("pending")?)
+        }
+    }
+}

@@ -1,0 +1,33 @@
+namespace even_dot
+
+// Keep account-facing cryptography in the system OpenSSL library.
+priv shareable extern service Crypto {
+    fn sha256(input: [u8], @ptr mut output: [u8]) -> u64 = "SHA256"
+    fn compare(@ptr a: [u8], @ptr b: [u8], len: u64) -> i32 = "CRYPTO_memcmp"
+}
+
+priv fn digest(value: str) -> [u8; 32] needs { Crypto } {
+    let hash: [u8; 32] = [0; 32]
+    let result = Crypto.sha256(value, mut hash)
+    assert result != 0
+    hash
+}
+
+priv fn token_hash(token: str) -> str needs { Crypto } {
+    std.enc.base64_str(digest(token), .Standard)
+}
+
+priv fn matches_token(token: str, hash: str) -> bool needs { Crypto } {
+    let actual = token_hash(token)
+    !token.is_empty() && actual.len() == hash.len() && Crypto.compare(actual, hash, actual.len()) == 0
+}
+
+test "hashes remain compatible with the original config.json" {
+    provide { Crypto } {
+        let hash = token_hash("abc")
+        assert hash == "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+        assert matches_token("abc", hash)
+        assert !matches_token("ABC", hash)
+        assert !matches_token("", token_hash(""))
+    }
+}

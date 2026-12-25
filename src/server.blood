@@ -1,0 +1,167 @@
+namespace even_dot
+
+// A bounded number of independent HTTP workers keeps model checks, sign-in,
+// and the immediate 409 response available while a phone waits on a turn.
+priv const WORKERS: u64 = 8
+
+priv struct Channels {
+    sockets: std.sync.Channel<std.os.Fd>
+    logins: std.sync.Channel<u8>
+    signals: std.sync.Channel<u8>
+}
+
+priv fn channels() -> Channels {
+    Channels {
+        sockets: std.sync.Channel.new<std.os.Fd>(16)
+        logins: std.sync.Channel.new<u8>(1)
+        signals: std.sync.Channel.new<u8>(1)
+    }
+}
+
+priv fn close_channels(queues: Channels) {
+    std.sync.Channel.close(queues.sockets)
+    std.sync.Channel.close(queues.logins)
+    std.sync.Channel.close(queues.signals)
+}
+
+priv fn release_channels(move shared: Shared<Channels>) needs { std.sys.Net } {
+    Shared.release_with<Channels>(move shared) { move queues => release_queues(move queues) }
+}
+
+priv fn release_queues(move queues: Channels) needs { std.sys.Net } {
+    let Channels { sockets, logins, signals } = move queues
+    std.sync.Channel.release(move logins)
+    std.sync.Channel.release(move signals)
+    std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+@derive(Copy)
+priv enum Role { Http, Login, Signals }
+
+priv struct Worker {
+    role: Role
+    state: Shared<Mutex<Portal>>
+    client: Shared<Mutex<Client>>
+    shared: Shared<Channels>
+    binary: str
+}
+
+priv fn release_worker(move worker: Worker) needs { std.sys.Net } {
+    let Worker { state, client, shared, .. } = move worker
+    Shared.release_mutex(move state)
+    Shared.release_mutex(move client)
+    release_channels(move shared)
+}
+
+priv fn running(state: Shared<Mutex<Portal>>) -> bool {
+    Shared.with_mutex(state) { mut p => !p.stopping }
+}
+
+priv fn work(worker: Worker)
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Curl, Crypto } {
+    Shared.with<Channels, ()>(worker.shared) { queues => work_with(worker, queues) }
+}
+
+priv fn work_with(worker: Worker, queues: Channels)
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Curl, Crypto } {
+    provide { LiveRemote, CodexDevice(worker.binary), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
+        match worker.role {
+            .Signals => watch(worker.state, worker.client),
+            .Login => {
+                while LoginJobs.next() && running(worker.state) {
+                    run_login(worker.state, worker.client)
+                }
+            },
+            .Http => {
+                loop {
+                    let socket = queues.sockets.recv() catch { std.sync.ChannelClosed {} => break }
+                    defer std.sys.Net.close_quiet(move socket)
+                    if !running(worker.state) { break }
+                    handle(socket, worker.state, worker.client)
+                }
+            },
+        }
+    }
+}
+
+priv fn spawn_workers(mut threads: Vec<std.sys.Thread<()>>, state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>,
+                      shared: Shared<Channels>, binary: str)
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Curl, Crypto, std.sys.Threads }
+    fails { Error } {
+    for i in 0..WORKERS + 2 {
+        let role: Role = if i == 0 { .Signals } else if i == 1 { .Login } else { .Http }
+        let arg = Worker {
+            role, state: state.share(), client: client.share(), shared: shared.share(), binary: binary.clone()
+        }
+        let result = std.sys.Thread.spawn(move arg) { move worker =>
+            defer release_worker(move worker)
+            work(worker)
+        }
+        match move result {
+            .Ok(thread) => threads.push_linear(move thread),
+            .Err(e) => {
+                release_worker(move e.arg)
+                fail .Transport
+            },
+        }
+    }
+}
+
+priv fn listen_on(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let options = std.sys.ListenOptions {}
+    std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(port), options) catch {
+        _ => std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), options) catch { _ => fail .Transport },
+    }
+}
+
+priv fn accept_connections(listener: std.os.Fd, signals: std.sys.SignalWatcher, queues: Channels)
+    needs { std.sys.Net, std.os.Libc, std.sys.Signals } fails { Error } {
+    loop {
+        let signal = std.sys.Signals.try_recv(signals) catch { _ => fail .Transport }
+        if signal.is_some() { return }
+        if !poll_socket(listener.borrow().raw_fd(), std.os.POLLIN, 100)? { continue }
+        let peer = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                if e.kind is .WouldBlock || e.kind.is_interrupted() { continue }
+                fail .Transport
+            }
+        }
+        match queues.sockets.try_send(move peer) {
+            .Ok(_) => {},
+            .Err(.Full(socket)) => std.sys.Net.close_quiet(move socket),
+            .Err(.Closed(socket)) => {
+                std.sys.Net.close_quiet(move socket)
+                return
+            },
+        }
+    }
+}
+
+priv fn serve(port: u16, move portal: Portal, move account: Client, binary: str)
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Curl, Crypto, std.sys.Threads, std.sys.Signals }
+    fails { Error } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail .Transport }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let listener = listen_on(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => fail .Transport }
+    let state = Shared.new_mutex(move portal)
+    defer Shared.release_mutex(move state)
+    let client = Shared.new_mutex(move account)
+    defer Shared.release_mutex(move client)
+    let shared = Shared.new(channels())
+    defer release_channels(move shared)
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    defer {
+        Shared.with_mutex(state) { mut p =>
+            p.stopping = true
+            p.cancelled = true
+        }
+        Shared.with<Channels, ()>(shared) { queues => close_channels(queues) }
+        Vec.drain_with(move threads) { move thread => std.sys.Thread.join(move thread) }
+    }
+    spawn_workers(mut threads, state, client, shared, binary)?
+    std.sys.Stdio.eprintln("Listening on port $port")
+    let result = Shared.with<Channels, Result<(), Error>>(shared) { queues => try accept_connections(listener, signals, queues) }
+    result?
+}

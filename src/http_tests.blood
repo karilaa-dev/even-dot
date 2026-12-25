@@ -1,0 +1,88 @@
+namespace even_dot
+
+// Exercise the actual request parser, peer address, router and response writer
+// over loopback. Only calls beyond the bridge are replaced by the fixture.
+priv fn round_trip(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, wire: str) -> str
+    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let phone = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move phone)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.send(phone, wire)?
+    handle(peer, state, client)
+    std.sys.Net.shutdown_write(peer)?
+    let data = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(phone, mut data, 8192)? > 0 {}
+    data.to_str() ?? ""
+}
+
+test "wire requests enforce the API boundary and complete a chunked turn" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture { page: ANSWER_JSON.replace("hi", "[hi](https://example.invalid)") })
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), private_web()?)?
+            assert p.web.host.is_empty()
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let host = "HTTP/1.1\r\nHost: dot.test\r\n"
+            let auth = "Authorization: Bearer key\r\n"
+            let get = "GET /v1/models $host"
+            let post = "POST $COMPLETIONS $host$auth"
+            let models = round_trip(state, client, "$get$auth\r\n")?
+            assert models.starts_with("HTTP/1.1 200 ") && models.contains("openclaw")
+            assert round_trip(state, client, "$get$auth$auth\r\n")?.starts_with("HTTP/1.1 401 ")
+            assert round_trip(state, client, "GET /login $host\r\n")?.starts_with("HTTP/1.1 401 ")
+            assert round_trip(state, client, "${post}Content-Length: 65537\r\n\r\n")?.starts_with("HTTP/1.1 413 ")
+            let malformed = "${post}Transfer-Encoding: chunked\r\n\r\nzz\r\n"
+            assert round_trip(state, client, malformed)?.starts_with("HTTP/1.1 400 ")
+            let body = QUESTION.replace("new", "hello")
+            let digits = std.text.Builder.new()
+            digits.push_hex(body.len(), 0, .Lower)
+            let size = std.text.Builder.finish(move digits)
+            let request = "${post}Transfer-Encoding: chunked\r\n\r\n$size\r\n$body\r\n0\r\n\r\n"
+            let reply = round_trip(state, client, request)?
+            assert reply.starts_with("HTTP/1.1 200 ")
+            assert reply.ends_with(r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#)
+            assert !std.sys.Fs.exists(temp.join("pending")?)?
+            let totals = Shared.with_mutex(f) { mut value => (value.sends, value.reads) }
+            assert totals == (1, 1)
+        }
+    }
+}
+
+test "owner identity comes from the loopback peer independently of forwarding headers" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            let (p, c) = startup(temp.path(), private_web()?)?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let base = "GET /login/status HTTP/1.1\r\nHost: dot.test\r\nTailscale-User-Login: Owner@example.invalid\r\n"
+            let wire = "${base}X-Forwarded-For: 192.0.2.1\r\n\r\n"
+            assert round_trip(state, client, wire)?.starts_with("HTTP/1.1 403 ")
+            Shared.with_mutex(state) { mut value => value.web.proxy = "127.0.0.1" }
+            let status = round_trip(state, client, wire)?
+            assert status.starts_with("HTTP/1.1 200 ") && status.contains("\"connected\":false")
+            assert round_trip(state, client, "${base}Tailscale-User-Login: Owner@example.invalid\r\n\r\n")?.starts_with("HTTP/1.1 403 ")
+            assert round_trip(state, client, wire.replace("status ", "status?x=1 "))?.starts_with("HTTP/1.1 403 ")
+        }
+    }
+}

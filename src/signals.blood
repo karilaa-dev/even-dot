@@ -1,0 +1,187 @@
+namespace even_dot
+
+priv const TOPIC: str = "calpico-chatgpt-messaging"
+priv const SUBSCRIBE: str = r#"[{"id":1,"command":{"type":"connect","presence":{"type":"presence","state":"background"}}},{"id":2,"command":{"type":"subscribe","topic_id":"calpico-chatgpt-messaging"}}]"#
+
+priv fn socket_url(body: str) -> str fails { Error } {
+    let url = try { document(body)?.field("websocket_url")?.as_str()? } catch { _ => fail .Provider }
+    if !url.starts_with("wss://ws.chatgpt.com/") || !safe_field(url) ||
+       url.contains("\\") || url.contains("#") { fail .Provider }
+    url
+}
+
+priv fn signal_matches(frame: std.json.Cursor, room: str) -> bool fails { std.json.Bad } {
+    if frame.str_or("type", "")? != "message" || frame.str_or("topic_id", "")? != TOPIC { return false }
+    let signal = frame.field("payload")?
+    let kind = signal.str_or("type", "")?
+    if kind != "calpico-message-add" && kind != "calpico-message-update" { return false }
+    let payload = signal.field("payload")?
+    let id = payload.str_or("room_id", "")?
+    if !id.is_empty() { return id == room }
+    payload.field("room")?.str_or("id", "")? == room
+}
+
+priv fn receive_signals(mut subscribed: bool, data: [u8], room: str) needs { Wake } fails { Error } {
+    let frames = document(data) catch { std.json.Bad { .. } => return }
+    loop {
+        let .Some(frame) = (frames.next_elem() ?? .None) else { break }
+        if (frame.i64_or("id", 0) ?? 0) == 2 {
+            let ok = try {
+                let reply = frame.field("reply")?
+                reply.str_or("type", "")? == "subscribe" && reply.str_or("topic_id", "")? == TOPIC
+            } catch { std.json.Bad { .. } => false }
+            if !ok { fail .Provider }
+            subscribed = true
+            Wake.notify()
+        } else if subscribed && (signal_matches(frame, room) ?? false) {
+            Wake.notify()
+        }
+    }
+}
+
+priv fn poll_socket(fd: i32, interest: i16, wait_ms: i32) -> bool needs { std.os.Libc } fails { Error } {
+    let batch = std.os.poll_batch(fd, interest)
+    let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), wait_ms) catch {
+        e => {
+            if e.code == std.os.EINTR { return false }
+            fail .Transport
+        }
+    }
+    ready > 0
+}
+
+// libcurl owns the metadata until the next WebSocket call. Copy the
+// documented curl_ws_frame immediately, never keeping a borrowed pointer.
+@repr(C) @derive(Copy)
+priv struct Frame {
+    age: i32
+    flags: i32
+    offset: i64
+    left: i64
+    len: u64
+}
+
+priv fn frame_info(address: u64) -> Frame needs { Curl } fails { Error } {
+    if address == 0 { fail .Transport }
+    let frame = Frame { age: 0, flags: 0, offset: 0, left: 0, len: 0 }
+    let _ = Curl.copy_frame(mut frame, address, std.mem.size_of<Frame>())
+    frame
+}
+
+priv const WS_TEXT: u32 = 1
+priv const WS_MORE: i32 = 4
+priv const WS_CLOSE: i32 = 8
+priv const WS_PING: u32 = 16
+priv const WS_PONG: i32 = 64
+
+priv fn ws_write(handle: u64, fd: i32, data: str, flags: u32) needs { Curl, std.os.Libc, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + 15 * SECOND
+    let sent: [u64; 1] = [0]
+    loop {
+        let code = Curl.ws_send(handle, data, mut sent, 0, flags)
+        if code == 0 && sent[0] == data.len() { return }
+        if code != CURLE_AGAIN || sent[0] != 0 || std.sys.Clock.now() >= deadline { fail .Transport }
+        let _ = poll_socket(fd, std.os.POLLOUT, 200)?
+    }
+}
+
+priv fn watch_socket(handle: u64, room: str, active: () -> bool)
+    needs { Wake, Curl, std.os.Libc, std.sys.Clock } fails { Error } {
+    let raw = info(handle, CURLINFO_ACTIVESOCKET)?
+    if raw > 0x7fff_ffff { fail .Transport }
+    let fd = raw.to_i32()
+    ws_write(handle, fd, SUBSCRIBE, WS_TEXT)?
+    let subscribed = false
+    let next_ping = std.sys.Clock.now() + 30 * SECOND
+    let pong_due: u64 = 0
+    let chunk: [u8; 16384] = [0; 16384]
+    let message = std.bytes.Bytes.new()
+    let count: [u64; 1] = [0]
+    let meta: [u64; 1] = [0]
+    while active() {
+        let now = std.sys.Clock.now()
+        if pong_due > 0 && now >= pong_due { fail .Transport }
+        if now >= next_ping {
+            if !subscribed { fail .Transport }
+            ws_write(handle, fd, "dot", WS_PING)?
+            next_ping = now + 30 * SECOND
+            pong_due = now + 15 * SECOND
+        }
+        let code = Curl.ws_receive(handle, mut chunk, mut count, mut meta)
+        if code == CURLE_AGAIN {
+            let _ = poll_socket(fd, std.os.POLLIN, 250)?
+            continue
+        }
+        if code != 0 { fail .Transport }
+        let frame = frame_info(meta[0])?
+        if (frame.flags & WS_CLOSE) != 0 { fail .Transport }
+        if (frame.flags & WS_PONG) != 0 {
+            pong_due = 0
+            continue
+        }
+        if message.len() + count[0] > 4_194_304 { fail .Provider }
+        message.push_bytes(chunk[0..count[0]])
+        if frame.left == 0 && (frame.flags & WS_MORE) == 0 {
+            receive_signals(mut subscribed, message, room)?
+            message.clear()
+        }
+    }
+}
+
+priv fn subscribe(url: str, room: str, active: () -> bool)
+    needs { Wake, Curl, std.os.Libc, std.sys.Clock } fails { Error } {
+    // Keep error responses from a failed upgrade out of stdout.
+    let sink: [u8; 4096] = [0; 4096]
+    let file = Curl.memory_file(mut sink, c"w")
+    if file == 0 { fail .Transport }
+    defer { let _ = Curl.close(file) }
+    let handle = Curl.init()
+    if handle == 0 { fail .Transport }
+    defer Curl.cleanup(handle)
+    provide { std.mem.Arena } {
+        configure(handle, url, 30_000)?
+        set_option(handle, CURLOPT_CONNECT_ONLY, 2)?
+        set_option(handle, CURLOPT_WRITEDATA, file)?
+        if Curl.perform(handle) != 0 { fail .Transport }
+    }
+    watch_socket(handle, room, active)?
+}
+
+priv fn watching(state: Shared<Mutex<Portal>>, profile: str) -> bool {
+    Shared.with_mutex(state) { mut p => !p.stopping && p.active.is_some() && p.cfg.login_dir == profile }
+}
+
+priv fn stream(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, dot: Dot)
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, std.os.Libc, Curl, Wake } fails { Error } {
+    let body = api(client, dot.profile, "/celsius/ws/user", std.sys.Clock.now() + REPLY_TIMEOUT)?
+    let url = socket_url(body)?
+    if watching(state, dot.profile) {
+        subscribe(url, dot.room, { => watching(state, dot.profile) })?
+    }
+}
+
+priv fn watch(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>)
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Curl, Wake } {
+    let delay = SECOND
+    loop {
+        let (stop, current) = Shared.with_mutex(state) { mut p => (p.stopping, p.active.clone()) }
+        if stop { return }
+        let .Some(dot) = current else {
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        let started = std.sys.Clock.now()
+        let result = try stream(state, client, dot)
+        if !watching(state, dot.profile) {
+            delay = SECOND
+            continue
+        }
+        if result.is_err() { std.sys.Stdio.eprintln("Signal stream disconnected. Reconnecting.") }
+        let now = std.sys.Clock.now()
+        if now - started >= 60 * SECOND { delay = SECOND }
+        while std.sys.Clock.now() < now + delay && watching(state, dot.profile) {
+            std.sys.Clock.sleep(std.time.millis(250))
+        }
+        delay = std.num.min(delay * 2, 60 * SECOND)
+    }
+}

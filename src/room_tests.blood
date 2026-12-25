@@ -1,0 +1,62 @@
+namespace even_dot
+
+priv const PRIMARY_JSON: str = r#"{"selection":{"thread_id":"thread","aeon_id":"primary","messaging_room_id":"dm","available":true}}"#
+priv const DETAILS_JSON: str = r#"{"status":"active","id":"primary","messaging_room_id":"dm"}"#
+priv const ROOM_JSON: str = r#"{"type":"DM","app_source":"chatgpt:messaging","id":"dm","aeon_id":"primary","members":[{"account_user_id":"me"},{"account_user_id":"bot","aeon_id":"primary"}]}"#
+priv const ANSWER_JSON: str = r#"{"items":[{"id":"answer","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"hi"}}]}"#
+
+test "primary selection, profile, verified members, and persisted room binding" {
+    provide { Crypto } {
+        let id = identity(fake_token(42))?
+        let s = selected(PRIMARY_JSON)?
+        assert active_profile(s, DETAILS_JSON)?
+        assert !active_profile(s, DETAILS_JSON.replace("active", "inactive"))?
+        assert !active_profile(s, DETAILS_JSON.replace("dm", "another"))?
+        assert (try selected(PRIMARY_JSON.replace("true", "false"))).is_err()
+        assert (try selected(PRIMARY_JSON.replace("\"thread\"", "\"..\""))).is_err()
+        for room in [
+            ROOM_JSON.replace("\"me\"", "\"stranger\"")
+            ROOM_JSON.replace("\"bot\"", "\"me\"")
+            ROOM_JSON.replace("\"members\":[", "\"members\":[{},")
+            ROOM_JSON.replace("\"DM\"", "\"group\"")
+            ROOM_JSON.replace("chatgpt:messaging", "other")
+        ] {
+            assert (try verified_room(s, id, "", room)).is_err()
+        }
+        let dot = verified_room(s, id, "", ROOM_JSON)?
+        assert binding(dot, id) == "59e45a08d354d004f04e3a596ef80cc50bfea52e0be45b73fb690b9f8655fc2f"
+        assert verified_room(s, id, "", ROOM_JSON.replace("\"me\"", "\"alias\""))?.own == "alias"
+        assert escape("id/a?b=x y") == "id%2Fa%3Fb%3Dx%20y"
+    }
+}
+
+test "ignore stale, deleted, foreign and interactive replies across pages" {
+    let dot = Dot { room: "dm", own: "me", sender: "bot", profile: "" }
+    let sent = Sent { id: "sent", created: std.time.parse_rfc3339("2026-01-01T00:00:01Z")?.ns }
+    let window = Window {}
+    let page = r#"{"next_cursor":"next","items":[
+        {"id":"stale","created_at":"2026-01-01T00:00:00Z","account_user_id":"bot","content":{"text":"stale"}},
+        {"id":"sent","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"echo"}},
+        {"id":"foreign","created_at":"2026-01-01T00:00:02Z","account_user_id":"other","content":{"text":"foreign"}},
+        {"id":"gone","created_at":"2026-01-01T00:00:02Z","deleted_at":"2026-01-01T00:00:03Z","account_user_id":"bot","content":{"text":"deleted"}},
+        {"id":"card","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"approval","elicitation":{}}},
+        {"id":"pick","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","message_metadata":{"option_picker":{"options":["one"]}},"content":{"text":"picker"}},
+        {"id":"blank","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":" "}},
+        {"id":"else","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","reply_to":{"message_id":"old"},"content":{"text":"unrelated"}},
+        {"id":"thread","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","reply_root_message_id":"old","content":{"text":"wrong thread"}}
+    ]}"#
+    assert read_page(mut window, dot, sent, page)? == "next"
+    assert answer(window).is_empty()
+    let later = r#"{"items":[
+        {"id":"later","created_at":"2026-01-01T00:00:04Z","account_user_id":"bot","content":{"text":"later"}},
+        {"id":"first","created_at":"2026-01-01T01:00:03.001+01:00","account_user_id":"bot","content":{"text":"first"}}
+    ]}"#
+    assert read_page(mut window, dot, sent, later)?.is_empty()
+    assert answer(window) == "first"
+    let other = r#"{"items":[{"id":"second","created_at":"2026-01-01T00:00:02Z","account_user_id":"me"}]}"#
+    let _ = read_page(mut window, dot, sent, other)?
+    assert answer(window).is_empty()
+    let explicit = r#"{"items":[{"id":"reply","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","reply_to":{"message_id":"sent"},"content":{"text":"linked"}}]}"#
+    let _ = read_page(mut window, dot, sent, explicit)?
+    assert answer(window) == "linked"
+}

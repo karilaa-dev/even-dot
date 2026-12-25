@@ -1,0 +1,24 @@
+Package {
+    name: "even_dot"
+    entry: "even_dot.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "SHA256", "CRYPTO_memcmp", "memcpy", "fmemopen", "fclose", "ftell",
+            "curl_global_init", "curl_global_cleanup", "curl_easy_init",
+            "curl_easy_cleanup", "curl_easy_setopt", "curl_easy_getinfo",
+            "curl_slist_append", "curl_slist_free_all", "curl_easy_perform",
+            "curl_ws_send", "curl_ws_recv"
+        ]
+        linux: Link { libs: ["curl", "crypto"] }
+    }
+}

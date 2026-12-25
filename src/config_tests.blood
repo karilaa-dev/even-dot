@@ -1,0 +1,91 @@
+namespace even_dot
+
+priv fn fake_token(expires: i64, user: str = "me", account: str = "account") -> str {
+    let claims = "{\"iat\":100,\"exp\":$expires,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\",\"chatgpt_user_id\":\"$user\",\"chatgpt_account_user_id\":\"alias\"}}"
+    let payload = std.enc.base64_str(claims, .UrlNoPad)
+    "test.$payload.unsigned"
+}
+
+priv fn manual_config() -> Config needs { Crypto } {
+    Config { access_token: fake_token(2_000_000_000), session_token: "session", token_sha256: token_hash("key") }
+}
+
+test "decode a single document and require a ChatGPT account" {
+    let id = identity(fake_token(42))?
+    assert id.account == "account" && id.user == "me" && id.account_user == "alias"
+    assert id.issued == 100 && id.expires == 42
+    for token in ["", "bad.token", "a.bad.b", fake_token(0), fake_token(42, ""), fake_token(42, "me", "bad\nheader")] {
+        assert (try identity(token)).is_err()
+    }
+    assert (try parse_config("{}{}")).is_err()
+    assert !valid_key("short")
+    assert valid_key("0123456789_abcdef-0123456789_abcdef-")
+    assert !valid_session("a;b")
+    assert !valid_session("a\nb")
+}
+
+test "directory locks, private atomic config, and unpaired device configs" {
+    provide { std.sys.Host, Crypto } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+        let lock = lock_data(dir)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let locked = try {
+            let another = lock_data(dir)?
+            std.sys.Fs.close_quiet(move another)
+            false
+        } catch { Error.Locked => true, e => fail e }
+        assert locked
+        let cfg = manual_config()
+        assert load_config(dir)?.is_none()
+        save_config(dir, cfg)?
+        let loaded = load_config(dir)?.unwrap_or(Config {})
+        assert loaded.access_token == cfg.access_token && loaded.session_token == "session"
+        assert matches_token("key", loaded.token_sha256)
+        let broken = cfg.clone()
+        broken.token_sha256 = ""
+        assert (try save_config(dir, broken)).is_err()
+        assert load_config(dir)?.unwrap_or(Config {}).access_token == cfg.access_token
+
+        let binding = std.enc.hex_str(digest("room"))
+        let json = "{\"access_token\":\"\",\"token_sha256\":null,\"login_dir\":\"login-1234\",\"binding\":\"$binding\"}"
+        let profile = parse_config(json)?
+        save_config(dir, profile)?
+        let saved = load_config(dir)?.unwrap_or(Config {})
+        assert saved.login_dir == "login-1234" && saved.token_sha256.is_empty()
+        assert saved.access_token.is_empty() && saved.session_token.is_empty()
+        for name in ["login-../", "login-1234/.", "login-", "login-a"] {
+            assert !valid_profile(name)
+        }
+        let file = std.sys.Fs.open(std.path.join(dir, "config.json"), .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o644)?
+        assert (try load_config(dir)).is_err()
+    }
+}
+
+test "load a previous manual config with a trailing newline and reject symlinked data" {
+    provide { std.sys.Host, Crypto } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        std.sys.Fs.create_dir_mode(data, PRIVATE_DIR)?
+        let path = std.path.join(data, "config.json")
+        let access = fake_token(2_000_000_000)
+        let hash = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+        let raw = "{\"access_token\":\"$access\",\"session_token\":\"session\",\"token_sha256\":\"$hash\"}\n"
+        let file = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, PRIVATE_FILE)?
+        std.sys.Fs.write_all(file, raw)?
+        let cfg = load_config(data)?.unwrap_or(Config {})
+        assert cfg.session_token == "session" && cfg.access_token == access && matches_token("abc", cfg.token_sha256)
+        let alias = temp.join("alias")?
+        std.sys.Fs.symlink(data, alias)?
+        assert !private_dir(alias)
+        std.sys.Fs.symlink(path, temp.join("config.json")?)?
+        assert (try load_config(temp.path())) is .Err(Error.Storage)
+    }
+}

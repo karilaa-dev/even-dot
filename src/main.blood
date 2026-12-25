@@ -1,0 +1,76 @@
+namespace even_dot
+
+priv fn port_number(value: str) -> u16 fails { Error } {
+    if value.is_empty() { return 8080 }
+    let n = std.num.parse_u64(value) catch { _ => fail .Invalid }
+    if n == 0 || n > 65535 { fail .Invalid }
+    n.to_u16()
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+priv fn run() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net,
+            std.sys.Random, std.sys.Signals, std.sys.Threads, std.os.Libc, Crypto, Curl } {
+    let dir = std.sys.Env.var_non_empty("DATA_DIR") ?? "/data"
+    let lock = lock_data(dir) catch {
+        Error.Locked => return report_error("Cannot lock DATA_DIR. Stop other instances first."),
+        _ => return report_error("DATA_DIR must be a private directory (mode 0700)."),
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let args = std.os.args()
+    if !args.is_empty() {
+        if args.len() == 1 && args[0] == "setup" {
+            setup(dir) catch {
+                Error.Invalid => return report_error("Check the ChatGPT credentials and use a separate random Even connection token."),
+                _ => return report_error("Setup needs an interactive terminal and writable private storage."),
+            }
+            return 0
+        }
+        if args.len() == 1 && args[0] == "resume" {
+            std.os.rmdir(std.path.join(dir, "pending")) catch {
+                std.os.Errno { .. } => return report_error("Cannot clear pending marker. Check that a send is pending."),
+            }
+            return 0
+        }
+        return report_error("Usage: even-dot [setup|resume]")
+    }
+    let port = port_number(env("PORT")) catch { _ => return report_error("PORT must be between 1 and 65535.") }
+    let web = settings(env("LOGIN_HOST"), env("LOGIN_PROXY_IP"), env("LOGIN_OWNER_SHA256")) catch {
+        _ => return report_error("Set LOGIN_HOST, LOGIN_PROXY_IP and LOGIN_OWNER_SHA256 together."),
+    }
+    if Curl.global_init(3) != 0 { return report_error("Cannot initialize the HTTP client.") }
+    defer Curl.global_cleanup()
+    std.sys.Process.ignore_sigpipe()
+    let binary = std.sys.which("codex-app-server", .BinaryOnly) ?? ""
+    let (portal, client) = provide { LiveRemote, CodexDevice(binary) } {
+        startup(dir, web) catch {
+            Error.Invalid | Error.Storage => return report_error("Need a private, valid config.json (mode 0600). Run setup or configure web login."),
+            Error.Room => return report_error("Could not verify the one-to-one Dot room."),
+            Error.Login => return report_error(LOGIN_ERROR),
+            _ => return report_error("Cannot discover primary Dot. Check connectivity, credentials and Dot selection."),
+        }
+    }
+    serve(port, move portal, move client, binary) catch { _ => return report_error("Cannot serve on the configured port.") }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Crypto, Curl } { run() }
+}
+
+test "PORT has the documented default and range" {
+    assert port_number("")? == 8080
+    assert port_number("1")? == 1
+    assert port_number("65535")? == 65535
+    for bad in ["0", "65536", "-1", "hello", "18446744073709551616"] {
+        assert (try port_number(bad)).is_err()
+    }
+}

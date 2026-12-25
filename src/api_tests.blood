@@ -1,0 +1,70 @@
+namespace even_dot
+
+priv const QUESTION: str = r#"{"model":"openclaw","messages":[{"role":"user","content":"old"},{"role":"user","content":"new"},{"role":"assistant","content":"ignored"}]}"#
+
+priv fn response_text(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn api_probe(request: Request) -> http.Response needs { Crypto } {
+    even_api(request, token_hash("sample")) { text =>
+        if text == "new" { .Ok("See [answer](https://example.org/results?id=123).") }
+        else { .Err(Error.Invalid) }
+    }
+}
+
+test "Even routes, authentication, agent, size, and last user message" {
+    provide { Crypto } {
+        let req = Request { method: .Get, path: "/v1/models" }
+        assert api_probe(req).status == 401
+        for auth in ["Bearer wrong", "Basic sample", "Bearer  sample", "Bearer "] {
+            req.headers = [("Authorization", auth.clone())]
+            let r = api_probe(req)
+            assert r.status == 401 && r.header("WWW-Authenticate") == .Some("Bearer")
+        }
+        req.headers = [("Authorization", "Bearer sample"), ("authorization", "Bearer sample")]
+        assert api_probe(req).status == 401
+        req.headers = [("Authorization", "bEaReR sample")]
+        let models = api_probe(req)
+        assert models.status == 200 && models.content_type == "application/json"
+        assert response_text(models) == r#"{"data":[{"id":"openclaw"}],"object":"list"}"#
+        assert models.header("Cache-Control") == .Some("no-store")
+        assert models.header("Link").is_some()
+        req.method = .Post
+        assert api_probe(req).status == 405
+        req.path = "/unknown"
+        assert api_probe(req).status == 404
+        req.path = COMPLETIONS
+        req.method = .Get
+        assert api_probe(req).status == 405
+        req.method = .Post
+        req.body = std.text.repeat(" ", MAX_BODY + 1)
+        assert api_probe(req).status == 413
+        for bad in [
+            "$QUESTION{}"
+            QUESTION.replace("openclaw", "other")
+            QUESTION.replace("new", " ")
+            QUESTION.replace("\"model\":", "\"stream\":true,\"model\":")
+            QUESTION.replace("\"new\"", "[]")
+            QUESTION.replace("user", "assistant")
+            "{}"
+        ] {
+            req.body = bad.clone()
+            assert api_probe(req).status == 400
+        }
+        req.body = QUESTION
+        assert api_probe(req).status == 200
+        req.headers.push(("X-OpenClaw-Agent-Id", "main"))
+        let result = api_probe(req)
+        assert result.status == 200
+        assert response_text(result) == r#"{"choices":[{"message":{"role":"assistant","content":"See answer."}}]}"#
+        req.headers.push(("X-OpenClaw-Agent-Id", "main"))
+        assert api_probe(req).status == 400
+        req.headers = [("Authorization", "Bearer sample"), ("x-openclaw-agent-id", "other")]
+        assert api_probe(req).status == 400
+        assert reply_error(.Timeout).status == 504
+        assert reply_error(.Uncertain).status == 502
+        assert reply_error(.Pending).status == 409
+        assert response_text(reply_error(.Storage)) == r#"{"error":{"message":"Dot unavailable"}}"#
+    }
+}

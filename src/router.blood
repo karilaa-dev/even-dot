@@ -1,0 +1,102 @@
+namespace even_dot
+
+priv shareable service LoginJobs {
+    fn schedule() -> bool
+    fn next() -> bool
+}
+
+priv layer LoginQueue(queue: std.sync.Channel<u8>): LoginJobs {
+    fn schedule() -> bool { queue.try_send(1).is_ok() }
+    fn next() -> bool { (try queue.recv()).is_ok() }
+}
+
+priv fn allowed(req: Request, web: Web) -> bool needs { Crypto } {
+    let login = header(req, "Tailscale-User-Login")
+    !web.host.is_empty() && req.peer == web.proxy && header(req, "Host") == web.host &&
+        !req.query && !login.is_empty() && std.enc.hex_str(digest(login.lower())) == web.owner
+}
+
+priv fn form_valid(req: Request, csrf: str) -> bool {
+    !csrf.is_empty() && header(req, "Content-Type") == "application/x-www-form-urlencoded" &&
+        req.body == "csrf=$csrf"
+}
+
+priv fn page(p: Portal, key: str = "") -> http.Response {
+    http.Response.ok(setup_page(p, key)).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn admin_response(mut p: Portal, req: Request) -> http.Response
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, LoginJobs, Crypto } {
+    if !allowed(req, p.web) {
+        return http.Response.text(403, "Use the configured owner's device on the private network.")
+    }
+    if req.method is .Get {
+        if req.path == "/" || req.path == "/login" { return page(p) }
+        if req.path == "/login/status" { return http.Response.json(200, p.status) }
+    }
+    if !(req.method is .Post) { return http.Response.status(404) }
+    let form = req.path.starts_with("/login/form/")
+    let guard = if form { form_valid(req, p.csrf) } else { header(req, "X-Even-Dot") == "1" }
+    if header(req, "Origin") != "https://${p.web.host}" || !guard {
+        return http.Response.text(403, "invalid origin")
+    }
+    if req.oversized { return http.Response.status(413) }
+    let path = if form { req.path.replace("/login/form/", "/login/") } else { req.path.clone() }
+    let redirect = http.Response.empty(303).with_header("Location", "/login")
+    if path == "/login/start" {
+        if p.status.busy || !LoginJobs.schedule() { return http.Response.text(409, "sign-in in progress") }
+        p.cancelled = false
+        p.status.busy = true
+        p.status.error = ""
+        p.login_deadline = std.sys.Clock.now() + LOGIN_TIMEOUT
+        return if form { redirect } else { http.Response.empty(202) }
+    }
+    if path == "/login/cancel" {
+        p.cancelled = true
+        p.status.code = ""
+        return if form { redirect } else { http.Response.empty(204) }
+    }
+    if path == "/login/token" {
+        if p.status.busy || p.active.is_none() { return http.Response.text(409, "sign in first") }
+        let .Ok(next_csrf) = (try random_key()) else { return http.Response.text(500, "cannot save token") }
+        let .Ok(key) = (try issue_token(mut p)) else { return http.Response.text(500, "cannot save token") }
+        // A browser reload must not silently rotate the key a second time.
+        p.csrf = move next_csrf
+        if form { return page(p, key) }
+        return json_response(200, "{\"token\":\"$key\"}")
+    }
+    http.Response.status(404)
+}
+
+priv fn secure_page(move response: http.Response) -> http.Response {
+    response.with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+}
+
+priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, text: str) -> str
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Error } {
+    let (dot, dir) = Shared.with_mutex(state) { mut p =>
+        if p.in_turn || p.stopping { fail Error.Pending }
+        if hash != p.cfg.token_sha256 { fail Error.Invalid }
+        let .Some(active) = p.active else { fail Error.Login }
+        p.in_turn = true
+        (active.clone(), p.dir.clone())
+    }
+    defer { Shared.with_mutex(state) { mut p => p.in_turn = false } }
+    ask(client, dot, dir, text)?
+}
+
+priv fn route(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, req: Request) -> http.Response
+    needs { Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } {
+    let (web, hash) = Shared.with_mutex(state) { mut p =>
+        let token = if p.active.is_some() { p.cfg.token_sha256.clone() } else { "" }
+        (!p.web.host.is_empty(), token)
+    }
+    if web && !req.path.starts_with("/v1/") {
+        let response = Shared.with_mutex(state) { mut p => admin_response(mut p, req) }
+        return secure_page(move response)
+    }
+    even_api(req, hash) { text => try dispatch_turn(state, client, hash, text) }
+}

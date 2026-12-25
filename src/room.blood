@@ -1,0 +1,81 @@
+namespace even_dot
+
+priv struct Selection {
+    thread: str
+    aeon: str
+    room: str
+}
+
+priv struct Dot {
+    room: str
+    own: str
+    sender: str
+    profile: str
+}
+
+priv fn binding(dot: Dot, id: Identity) -> str needs { Crypto } {
+    let fields: Vec<str> = [id.account.clone(), id.user.clone(), dot.room.clone(), dot.own.clone(), dot.sender.clone()]
+    std.enc.hex_str(digest(std.text.join(fields, "\0")))
+}
+
+priv fn selected(bytes: str) -> Selection fails { Error } {
+    let result = try {
+        let item = document(bytes)?.field("selection")?
+        if !item.bool_or("available", false)? { fail Error.Room }
+        Selection {
+            thread: item.field("thread_id")?.as_str()?
+            aeon: item.field("aeon_id")?.as_str()?
+            room: item.field("messaging_room_id")?.as_str()?
+        }
+    } catch { _ => fail .Room }
+    if !safe_field(result.thread) || !safe_field(result.aeon) || !safe_field(result.room) ||
+       result.thread == "." || result.thread == ".." || result.room == "." || result.room == ".." { fail .Room }
+    result
+}
+
+priv fn active_profile(s: Selection, bytes: str) -> bool fails { std.json.Bad } {
+    let p = document(bytes)?
+    let thread = p.str_or("active_root_thread_id", "")?
+    p.str_or("status", "")? == "active" && p.str_or("id", "")? == s.aeon &&
+        p.str_or("messaging_room_id", "")? == s.room && (thread.is_empty() || thread == s.thread)
+}
+
+priv fn verified_room(s: Selection, id: Identity, profile: str, bytes: str) -> Dot fails { Error } {
+    try {
+        let room = document(bytes)?
+        if room.str_or("type", "")? != "DM" || room.str_or("app_source", "")? != "chatgpt:messaging" ||
+           room.str_or("id", "")? != s.room || room.str_or("aeon_id", "")? != s.aeon { fail Error.Room }
+        let members = room.field("members")?
+        let own = ""
+        let sender = ""
+        let count: u64 = 0
+        while members.next_elem()? is .Some(member) {
+            count += 1
+            let user = member.field("account_user_id")?.as_str()?
+            let aeon = member.str_or("aeon_id", "")?
+            if !safe_field(user) || count > 2 { fail Error.Room }
+            if user == id.user || user == id.account_user {
+                if !aeon.is_empty() { fail Error.Room }
+                own = move user
+            } else if aeon == s.aeon {
+                sender = move user
+            }
+        }
+        if own.is_empty() || sender.is_empty() { fail Error.Room }
+        Dot { room: s.room.clone(), own: move own, sender: move sender, profile: profile.clone() }
+    } catch { _ => fail .Room }
+}
+
+priv fn connect(client: Shared<Mutex<Client>>, deadline: u64) -> Dot
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
+    let (profile, expected) = Shared.with_mutex(client) { mut c => (c.cfg.login_dir.clone(), c.cfg.binding.clone()) }
+    let primary = api(client, profile, "/tbo/primary", deadline)?
+    let s = selected(primary)?
+    let details = api(client, profile, "/tbo/by-thread/${escape(s.thread)}", deadline)?
+    if !(active_profile(s, details) ?? false) { fail .Room }
+    let data = api(client, profile, "/messaging/rooms/${escape(s.room)}", deadline)?
+    let id = Shared.with_mutex(client) { mut c => c.id.clone() }
+    let dot = verified_room(s, id, profile, data)?
+    if !expected.is_empty() && binding(dot, id) != expected { fail .Room }
+    dot
+}

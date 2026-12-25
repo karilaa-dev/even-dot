@@ -1,0 +1,95 @@
+namespace even_dot
+
+priv const MAX_BODY: u64 = 65536
+priv const COMPLETIONS: str = "/v1/chat/completions"
+
+priv struct Request {
+    method: http.Method
+    path: str
+    peer: str = ""
+    query: bool = false
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    oversized: bool = false
+}
+
+// Duplicates are never accepted as a valid credential, identity or agent.
+// The optional fallback only applies if the field is entirely absent.
+priv fn header(req: Request, name: str, fallback: str = "") -> str {
+    let found = false
+    let value = fallback.clone()
+    for (key, item) in req.headers {
+        if key.eq_ignore_ascii_case(name) {
+            if found { return "" }
+            value = item.clone()
+            found = true
+        }
+    }
+    value
+}
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv fn api_json(status: u16, move body: str) -> http.Response {
+    json_response(status, move body).with_header("Link", "<https://github.com/karilaa-dev/even-dot>; rel=\"source\"")
+}
+
+priv fn api_error(status: u16, message: str) -> http.Response {
+    api_json(status, "{\"error\":{\"message\":${std.json.encode(message)}}}")
+}
+
+priv fn reply_error(err: Error) -> http.Response {
+    match err {
+        .Pending => api_error(409, "another request is active or unresolved"),
+        .Timeout => api_error(504, "Dot timed out; check ChatGPT before resuming"),
+        .Uncertain => api_error(502, "delivery or reply uncertain; check ChatGPT before resuming"),
+        _ => api_error(502, "Dot unavailable"),
+    }
+}
+
+priv fn authorized(req: Request, hash: str) -> bool needs { Crypto } {
+    let auth = header(req, "Authorization")
+    let pair = auth.split_once(" ") catch { std.NotFound {} => return false }
+    pair.before.eq_ignore_ascii_case("Bearer") && matches_token(pair.after, hash)
+}
+
+priv fn question(body: str) -> str fails { std.json.Bad } {
+    let doc = document(body)?
+    if doc.str_or("model", "")? != "openclaw" || doc.bool_or("stream", false)? {
+        fail std.json.Bad { at: 0, expected: "non-streaming openclaw", found: .Other }
+    }
+    let .Some(messages) = doc.opt_field("messages")? else { return "" }
+    let text = ""
+    while messages.next_elem()? is .Some(msg) {
+        let role = msg.str_or("role", "")?
+        let value = msg.str_or("content", "")?
+        if role == "user" { text = move value }
+    }
+    text
+}
+
+priv fn even_api(req: Request, hash: str, send: str -> Result<str, Error>) -> http.Response needs { Crypto } {
+    if !authorized(req, hash) {
+        return api_error(401, "unauthorized").with_header("WWW-Authenticate", "Bearer")
+    }
+    if req.path == "/v1/models" {
+        if !(req.method is .Get) { return api_error(405, "method not allowed").with_header("Allow", "GET") }
+        return api_json(200, r#"{"data":[{"id":"openclaw"}],"object":"list"}"#)
+    }
+    if req.path != COMPLETIONS { return api_error(404, "unknown route") }
+    if !(req.method is .Post) { return api_error(405, "method not allowed").with_header("Allow", "POST") }
+    if req.oversized || req.body.len() > MAX_BODY { return api_error(413, "cannot read request (64 KiB limit)") }
+    let invalid = "expected non-streaming openclaw request for agent main"
+    if header(req, "x-openclaw-agent-id", "main") != "main" { return api_error(400, invalid) }
+    let text = question(req.body) catch { std.json.Bad { .. } => return api_error(400, invalid) }
+    if text.trim().is_empty() { return api_error(400, "missing user text") }
+    let reply = match send(text) {
+        .Ok(value) => value,
+        .Err(err) => return reply_error(err),
+    }
+    if reply.trim().is_empty() { return api_error(502, "Dot unavailable") }
+    let content = std.json.encode(link_labels(reply))
+    api_json(200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":$content}}]}")
+}

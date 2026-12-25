@@ -1,0 +1,113 @@
+namespace even_dot
+
+priv const SUBSCRIBED: str = r#"[{"id":2,"reply":{"type":"subscribe","topic_id":"calpico-chatgpt-messaging"}}]"#
+priv const ADDED: str = r#"[{"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"dm","message":{"account_user_id":"bot","id":"answer"}}}}]"#
+
+priv layer CountingWake(count: Shared<Mutex<u64>>): Wake {
+    fn notify() { Shared.with_mutex(count) { mut n => n += 1 } }
+    fn drain() {}
+    fn wait(timeout_ns: u64) fails { Error } {}
+}
+
+test "signals require the right secure origin, subscription, topic and room" {
+    for url in ["ws://ws.chatgpt.com/", "wss://ws.chatgpt.com.example/", "wss://user@ws.chatgpt.com/", "wss://ws.chatgpt.com:443/"] {
+        assert (try socket_url("{\"websocket_url\":\"$url\"}")).is_err()
+    }
+    let good = "wss://ws.chatgpt.com/signals?key=1234"
+    assert socket_url("{\"websocket_url\":\"$good\"}")? == good
+    let count = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move count)
+    provide { CountingWake(count) } {
+        let subscribed = false
+        receive_signals(mut subscribed, ADDED, "dm")?
+        assert (Shared.with_mutex(count) { mut n => n }) == 0
+        assert (try receive_signals(mut subscribed, SUBSCRIBED.replace("subscribe", "wrong"), "dm")).is_err()
+        receive_signals(mut subscribed, SUBSCRIBED, "dm")?
+        assert subscribed
+        receive_signals(mut subscribed, ADDED, "other")?
+        receive_signals(mut subscribed, ADDED.replace(TOPIC, "other"), "dm")?
+        receive_signals(mut subscribed, ADDED.replace("message-add", "typing"), "dm")?
+        receive_signals(mut subscribed, "{{", "dm")?
+        assert (Shared.with_mutex(count) { mut n => n }) == 1
+        receive_signals(mut subscribed, ADDED, "dm")?
+        let update = ADDED.replace("message-add", "message-update").replace("\"room_id\":\"dm\"", "\"room\":{\"id\":\"dm\"}")
+        receive_signals(mut subscribed, update, "dm")?
+        assert (Shared.with_mutex(count) { mut n => n }) == 3
+    }
+}
+
+priv fn websocket_peer(socket: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(socket)?
+    defer std.sys.Net.close_quiet(move peer)
+    let data = std.bytes.Bytes.new()
+    let key = loop {
+        if data.len() > 8192 || std.sys.Net.recv_upto(peer, mut data, 8192)? == 0 { return false }
+        let text = data.to_str() ?? ""
+        if !text.contains("\r\n\r\n") { continue }
+        let result = ""
+        for line in text.lines() {
+            if line.ascii_lower_str().starts_with("sec-websocket-key:") {
+                result = line[18..line.len()].trim()
+            }
+        }
+        break result
+    }
+    if key.is_empty() { return false }
+    let reply = std.bytes.Bytes.new()
+    if !http.write_websocket_upgrade(mut reply, key, "", "") { return false }
+    std.sys.Net.send(peer, reply)?
+    data.clear()
+    loop {
+        if data.len() > 8192 || std.sys.Net.recv_upto(peer, mut data, 8192)? == 0 { return false }
+        match http.ws_decode_frame(data, 8192) {
+            .Incomplete => continue,
+            .Frame { frame, .. } => {
+                if !frame.masked || !std.bytes.eq(frame.payload, SUBSCRIBE) { return false }
+                break
+            },
+            _ => return false,
+        }
+    }
+    std.sys.Net.send(peer, http.ws_encode_frame(true, 1, SUBSCRIBED, .None))?
+    std.sys.Net.send(peer, http.ws_encode_frame(false, 1, ADDED[0..50], .None))?
+    std.sys.Net.send(peer, http.ws_encode_frame(true, 0, ADDED[50..ADDED.len()], .None))?
+    true
+}
+
+test "loopback websocket handshake, subscription, resync and fragmented message" {
+    let count = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move count)
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Curl } {
+        assert Curl.global_init(3) == 0
+        defer Curl.global_cleanup()
+        let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move socket)
+        let port = std.sys.Net.local_port(socket)?
+        let worker = std.sys.Thread.spawn((count.share(), port)) { move arg =>
+            let (calls, listen_port) = move arg
+            defer Shared.release_mutex(move calls)
+            count_socket_events(calls, listen_port)
+        }
+        let thread = match move worker {
+            .Ok(t) => move t,
+            .Err(e) => {
+                Shared.release_mutex(move e.arg.0)
+                fail e.error
+            },
+        }
+        let sent = try websocket_peer(socket)
+        let received = std.sys.Thread.join(move thread)
+        assert sent? && received
+        assert (Shared.with_mutex(count) { mut n => n }) == 2
+    }
+}
+
+priv fn count_socket_events(calls: Shared<Mutex<u64>>, port: u16) -> bool
+    needs { Curl, std.sys.Clock, std.os.Libc } {
+    provide { CountingWake(calls) } {
+        let active = try subscribe("ws://127.0.0.1:$port/signals", "dm", { =>
+            (Shared.with_mutex(calls) { mut n => n }) < 2
+        })
+        active.is_ok()
+    }
+}

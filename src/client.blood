@@ -1,0 +1,138 @@
+namespace even_dot
+
+// Text-only subset of Beeper's ChatGPT Dots client, adapted for Blood.
+// See NOTICE for the original revision and license.
+priv const SECOND: u64 = 1_000_000_000
+priv const API: str = "https://chatgpt.com/backend-api"
+priv const SESSION_URL: str = "https://chatgpt.com/api/auth/session?refresh=true&reason=token_expired"
+
+priv shareable service Device {
+    fn login(home: str, deadline: u64, progress: str -> bool) -> str fails { Error }
+    fn token(home: str, refresh: bool, deadline: u64) -> str fails { Error }
+}
+
+priv struct Client {
+    dir: str
+    cfg: Config
+    access: str
+    id: Identity
+}
+
+priv struct Access {
+    token: str
+    account: str
+}
+
+priv fn new_client(dir: str, cfg: Config, access: str) -> Client fails { Error } {
+    Client { dir: dir.clone(), cfg: cfg.clone(), access: access.clone(), id: identity(access)? }
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    deadline - now
+}
+
+priv fn send_http(request: Outgoing, deadline: u64) -> Incoming needs { std.sys.Clock, Remote } fails { Error } {
+    let ms = std.num.min(30_000, (remaining(deadline)? + 999_999) / 1_000_000)
+    let response = Remote.exchange(request, ms)?
+    let _ = remaining(deadline)?
+    response
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn renewal(client: Client, deadline: u64) -> (str, str)
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !client.cfg.login_dir.is_empty() {
+        let home = std.path.join(client.dir, client.cfg.login_dir)
+        if !private_dir(home) { fail .Login }
+        return (Device.token(home, true, deadline)?, "")
+    }
+    let headers: Vec<str> = [
+        "Authorization: Bearer ${client.access}",
+        "Cookie: __Secure-next-auth.session-token=${client.cfg.session_token}",
+    ]
+    if client.id.issued > 0 {
+        headers.push("X-OpenAI-Failed-Access-Token-Iat: ${client.id.issued}")
+    }
+    let response = send_http(Outgoing { url: SESSION_URL, headers: move headers, limit: 65536 }, deadline)?
+    if response.status != 200 { fail .Login }
+    try {
+        let doc = document(response.body)?
+        (doc.field("accessToken")?.as_str()?, doc.field("sessionToken")?.as_str()?)
+    } catch { _ => fail .Login }
+}
+
+priv fn refresh(mut client: Client, deadline: u64)
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let (access, session) = renewal(client, deadline)?
+    let id = identity(access)?
+    let now = unix_now()
+    if id.account != client.id.account || id.user != client.id.user || id.expires <= now ||
+       (id.expires > client.id.expires && id.expires < now + 60) { fail .Login }
+    if client.cfg.login_dir.is_empty() {
+        let updated = Config {
+            access_token: access.clone(), session_token: move session, token_sha256: client.cfg.token_sha256.clone()
+        }
+        save_config(client.dir, updated)?
+        client.cfg = move updated
+    }
+    client.access = move access
+    client.id = move id
+}
+
+// Serialize renewal with other users of the same account. If a competing
+// request has already replaced a rejected token, reuse the replacement.
+priv fn credentials(client: Shared<Mutex<Client>>, profile: str, failed: str, deadline: u64) -> Access
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock } fails { Error } {
+    Shared.with_mutex(client, { mut c =>
+        let _ = remaining(deadline)?
+        if c.cfg.login_dir != profile || c.access.is_empty() { fail Error.Login }
+        if (failed.is_empty() && c.id.expires < unix_now() + 300) || c.access == failed {
+            refresh(mut c, deadline)?
+        }
+        Access { token: c.access.clone(), account: c.id.account.clone() }
+    })
+}
+
+priv fn attempt(auth: Access, path: str, body: str, deadline: u64) -> Incoming
+    needs { Remote, std.sys.Clock } fails { Error } {
+    send_http(Outgoing {
+        url: "$API$path"
+        headers: [
+            "Authorization: Bearer ${auth.token}"
+            "ChatGPT-Account-Id: ${auth.account}"
+            "X-OpenAI-Expected-Account-Id: ${auth.account}"
+            "Content-Type: application/json"
+        ]
+        body: body.clone()
+    }, deadline)?
+}
+
+// A message POST is retried only on an explicit 401, with the same
+// idempotency token. An ambiguous transport failure is never a reason to resend.
+priv fn api(client: Shared<Mutex<Client>>, profile: str, path: str, deadline: u64, body: str = "") -> str
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock } fails { Error } {
+    for n in 0..2 {
+        let auth = credentials(client, profile, "", deadline)?
+        let response = attempt(auth, path, body, deadline)?
+        if response.status == 401 {
+            let replacement = credentials(client, profile, auth.token, deadline)?
+            response = attempt(replacement, path, body, deadline)?
+        }
+        if response.status >= 200 && response.status < 300 { return response.body }
+        if !body.is_empty() || n != 0 || response.status < 502 || response.status > 504 { fail .Provider }
+        let wait = std.num.min(SECOND, remaining(deadline)?)
+        std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+    }
+    fail .Provider
+}
+
+priv fn escape(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Component)
+    out
+}

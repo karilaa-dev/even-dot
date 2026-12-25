@@ -1,0 +1,148 @@
+namespace even_dot
+
+priv fn private_web() -> Web needs { Crypto } fails { Error } {
+    settings("dot.test", "192.0.2.1", std.enc.hex_str(digest("owner@example.invalid")))?
+}
+
+priv fn admin_request(method: http.Method, path: str) -> Request {
+    Request {
+        method, path: path.clone(), peer: "192.0.2.1"
+        headers: [
+            ("Host", "dot.test")
+            ("Tailscale-User-Login", "Owner@EXAMPLE.INVALID")
+            ("Origin", "https://dot.test")
+            ("X-Even-Dot", "1")
+        ]
+    }
+}
+
+priv fn model_request(key: str) -> Request {
+    Request { method: .Get, path: "/v1/models", headers: [("Authorization", "Bearer $key")] }
+}
+
+test "owner portal requires the actual proxy, exact origin, one owner and no query" {
+    let logins = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move logins)
+    provide { std.sys.Host, Crypto, LoginQueue(logins) } {
+        let web = private_web()?
+        assert (try settings(web.host, web.proxy, "")).is_err()
+        assert (try settings("host:123", web.proxy, web.owner)).is_err()
+        assert (try settings(web.host, "no IP", web.owner)).is_err()
+        let p = Portal { dir: "/unused", web: web.clone(), csrf: "nonce" }
+        let req = admin_request(.Post, "/login/token")
+        assert admin_response(mut p, req).status == 409
+        for i in 0..9 {
+            let bad = req.clone()
+            match i {
+                0 => {
+                    bad.peer = "192.0.2.2"
+                    bad.headers.push(("X-Forwarded-For", web.proxy.clone()))
+                },
+                1 => bad.headers[0] = ("Host", "wrong.test"),
+                2 => bad.headers[1] = ("Other", "owner@example.invalid"),
+                3 => bad.headers.push(("Tailscale-User-Login", "Owner@EXAMPLE.INVALID")),
+                4 => bad.headers[1] = ("Tailscale-User-Login", "other@example.invalid"),
+                5 => bad.headers[2] = ("Origin", "https://wrong.test"),
+                6 => bad.headers[3] = ("Other", "1"),
+                7 => bad.query = true,
+                _ => bad.headers.push(("Origin", "https://dot.test")),
+            }
+            assert admin_response(mut p, bad).status == 403
+        }
+        for path in ["/", "/login", "/login/status"] {
+            let response = secure_page(admin_response(mut p, admin_request(.Get, path)))
+            assert response.status == 200
+            assert response.header("Cache-Control") == .Some("no-store")
+            assert response.header("Content-Security-Policy").is_some()
+            assert !response_text(response).is_empty()
+        }
+        let form = admin_request(.Post, "/login/form/start")
+        form.headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+        assert admin_response(mut p, form).status == 403
+        form.body = "csrf=nonce"
+        assert admin_response(mut p, form).status == 303
+        assert LoginJobs.next()
+        p.status.code = "AAAA-1111"
+        let html = setup_page(p)
+        assert html.contains("AAAA-1111") && html.contains(DEVICE_URL) && html.contains("refresh")
+        assert !html.contains("<script")
+    }
+}
+
+priv fn token_from(response: http.Response) -> str fails { std.json.Bad } {
+    let body = response_text(response)
+    document(body)?.field("token")?.as_str()?
+}
+
+test "cancel, pair, rotate, reconnect and reject a changed room without affecting the active token" {
+    let logins = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move logins)
+    let signals = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move signals)
+    provide { std.sys.Host, Crypto, LoginQueue(logins), SignalQueue(signals), std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            let (portal, account) = startup(dir.path(), private_web()?)?
+            let state = Shared.new_mutex(move portal)
+            let client = Shared.new_mutex(move account)
+            defer Shared.release_mutex(move client)
+            defer Shared.release_mutex(move state)
+            let start = admin_request(.Post, "/login/start")
+            let issue = admin_request(.Post, "/login/token")
+            let status = admin_request(.Get, "/login/status")
+            assert route(state, client, model_request("")).status == 401
+            assert route(state, client, issue).status == 409
+            assert route(state, client, start).status == 202
+            assert route(state, client, start).status == 409
+            assert route(state, client, admin_request(.Post, "/login/cancel")).status == 204
+            assert LoginJobs.next()
+            run_login(state, client)
+            assert std.sys.Fs.list(dir.path())?.is_empty()
+
+            assert route(state, client, start).status == 202
+            assert LoginJobs.next()
+            run_login(state, client)
+            let connected = response_text(route(state, client, status))
+            assert connected.contains("\"connected\":true")
+            assert route(state, client, model_request("")).status == 401
+            let first = token_from(route(state, client, issue))?
+            assert first.len() == 48
+            assert route(state, client, model_request(first)).status == 200
+            let next = token_from(route(state, client, issue))?
+            assert next != first
+            assert route(state, client, model_request(first)).status == 401
+            assert route(state, client, model_request(next)).status == 200
+            let stored = load_config(dir.path())?.unwrap_or(Config {})
+            assert valid_profile(stored.login_dir)
+            assert stored.access_token.is_empty() && stored.session_token.is_empty()
+            let json = std.sys.Fs.read_text(dir.join("config.json")?)?
+            let report = response_text(route(state, client, status))
+            for value in [first.clone(), next.clone(), fake_token(2_000_000_000), "ABCD-1234"] {
+                assert !json.contains(value) && !report.contains(value)
+            }
+            let check = reconnect(dir.path(), stored)?
+            assert check.dot.sender == "bot"
+            Shared.with_mutex(f) { mut fixture => fixture.room = ROOM_JSON.replace("\"bot\"", "\"different\"") }
+            assert route(state, client, start).status == 202
+            assert LoginJobs.next()
+            run_login(state, client)
+            assert load_config(dir.path())?.unwrap_or(Config {}).login_dir == stored.login_dir
+            assert response_text(route(state, client, status)).contains(ROOM_ERROR)
+            assert std.sys.Fs.list(dir.path())?.len() == 2
+            assert route(state, client, model_request(next)).status == 200
+            assert (Shared.with_mutex(f) { mut fixture => fixture.sends }) == 0
+
+            let form = admin_request(.Post, "/login/form/token")
+            form.headers.push(("Content-Type", "application/x-www-form-urlencoded"))
+            let csrf = Shared.with_mutex(state) { mut p => p.csrf.clone() }
+            form.body = "csrf=$csrf"
+            let issued = route(state, client, form)
+            assert issued.status == 200 && response_text(issued).contains("id=\"token\"")
+            assert route(state, client, form).status == 403
+            assert route(state, client, model_request(next)).status == 401
+        }
+    }
+}

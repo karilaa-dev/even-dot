@@ -1,0 +1,154 @@
+namespace even_dot
+
+priv struct Fixture {
+    calls: Vec<Outgoing> = []
+    room: str = ROOM_JSON
+    page: str = ANSWER_JSON
+    reads: u64 = 0
+    empty_reads: u64 = 0
+    sends: u64 = 0
+    bad_ack: bool = false
+    lose_send: bool = false
+    status_once: u64 = 0
+    user: str = "me"
+    refreshed: bool = false
+}
+
+priv fn fixture_body(mut f: Fixture, request: Outgoing) -> str fails { Error } {
+    if request.url == SESSION_URL {
+        let access = fake_token(2_000_000_000, f.user)
+        return "{\"accessToken\":\"$access\",\"sessionToken\":\"renewed\"}"
+    }
+    if request.url == "$API/tbo/primary" { return PRIMARY_JSON }
+    if request.url == "$API/tbo/by-thread/thread" { return DETAILS_JSON }
+    if request.url == "$API/messaging/rooms/dm" { return f.room.clone() }
+    if request.url == "$API/celsius/ws/user" { return r#"{"websocket_url":"wss://ws.chatgpt.com/signals"}"# }
+    if request.url == "$API/messaging/rooms/dm/messages" {
+        f.sends += 1
+        if f.lose_send { fail .Transport }
+        let post = std.json.decode<Post>(request.body) catch { _ => fail .Invalid }
+        if post.request_id != post.idempotency_token || post.content.text != "hello" ||
+            (std.Uuid.parse(post.request_id) catch { _ => fail .Invalid }).version() != 4 { fail .Invalid }
+        let id = if f.bad_ack { "wrong" } else { post.request_id.clone() }
+        return "{\"id\":\"sent\",\"request_id\":\"$id\",\"account_user_id\":\"me\",\"created_at\":\"2026-01-01T00:00:01Z\"}"
+    }
+    if request.url == "$API/messaging/rooms/dm/messages?after=sent&limit=32" {
+        f.reads += 1
+        return if f.reads <= f.empty_reads { "{}" } else { f.page.clone() }
+    }
+    fail .Provider
+}
+
+priv layer FakeRemote(state: Shared<Mutex<Fixture>>): Remote {
+    fn exchange(request: Outgoing, timeout_ms: u64) -> Incoming fails { Error } {
+        Shared.with_mutex(state) { mut f =>
+            f.calls.push(request.clone())
+            if timeout_ms == 0 || timeout_ms > 30000 { fail Error.Timeout }
+            if f.status_once > 0 {
+                let status = f.status_once
+                f.status_once = 0
+                Incoming { status, body: "{}" }
+            } else {
+                Incoming { status: 200, body: fixture_body(mut f, request)? }
+            }
+        }
+    }
+}
+
+priv layer FakeDevice(state: Shared<Mutex<Fixture>>): Device {
+    fn login(home: str, deadline: u64, progress: str -> bool) -> str fails { Error } {
+        if !home.contains("/login-") || deadline == 0 { fail .Login }
+        if !progress("ABCD-1234") { fail .Cancelled }
+        fake_token(2_000_000_000)
+    }
+    fn token(home: str, refresh: bool, deadline: u64) -> str fails { Error } {
+        if !home.contains("/login-") || deadline == 0 { fail .Login }
+        Shared.with_mutex(state) { mut f =>
+            f.refreshed = refresh
+            fake_token(2_000_000_000, f.user)
+        }
+    }
+}
+
+priv layer PollOnly: Wake needs { std.sys.Clock } {
+    fn notify() {}
+    fn drain() {}
+    fn wait(timeout_ns: u64) fails { Error } { std.sys.Clock.sleep(std.time.Duration { ns: timeout_ns.to_i64() }) }
+}
+
+test "manual renewal swaps the pair on disk and confines cookies to renewal" {
+    provide { std.sys.Host, Crypto } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let cfg = manual_config()
+        cfg.access_token = fake_token(1)
+        save_config(dir, cfg)?
+        let state = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move state)
+        let client = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
+        defer Shared.release_mutex(move client)
+        provide { FakeRemote(state), FakeDevice(state) } {
+            let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
+            assert dot.sender == "bot" && dot.own == "me"
+        }
+        let current = load_config(dir)?.unwrap_or(Config {})
+        assert current.access_token == fake_token(2_000_000_000)
+        assert current.session_token == "renewed"
+        assert current.token_sha256 == cfg.token_sha256
+        let calls = Shared.with_mutex(state) { mut f => f.calls.clone() }
+        assert calls.len() == 4
+        assert calls[0].url == SESSION_URL
+        assert calls[0].headers.contains("Cookie: __Secure-next-auth.session-token=session")
+        assert calls[0].headers.contains("X-OpenAI-Failed-Access-Token-Iat: 100")
+        for i in 1..4 {
+            assert calls[i].headers.contains("Authorization: Bearer ${current.access_token}")
+            assert calls[i].headers.contains("ChatGPT-Account-Id: account")
+            assert calls[i].headers.contains("X-OpenAI-Expected-Account-Id: account")
+            for h in calls[i].headers { assert !h.starts_with("Cookie:") }
+        }
+    }
+}
+
+test "401 renewal must keep the original identity" {
+    provide { std.sys.Host, Crypto } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cfg = manual_config()
+        save_config(temp.path(), cfg)?
+        let state = Shared.new_mutex(Fixture { status_once: 401, user: "another" })
+        defer Shared.release_mutex(move state)
+        let client = Shared.new_mutex(new_client(temp.path(), cfg, cfg.access_token)?)
+        defer Shared.release_mutex(move client)
+        provide { FakeRemote(state), FakeDevice(state) } {
+            assert (try connect(client, std.sys.Clock.now() + 10 * SECOND)).is_err()
+        }
+        assert load_config(temp.path())?.unwrap_or(Config {}).session_token == "session"
+        assert (Shared.with_mutex(state) { mut f => f.calls.len() }) == 2
+    }
+}
+
+test "device renewal never sends a cookie or calls the web session endpoint" {
+    provide { std.sys.Host, Crypto } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.create_dir_mode(temp.join("login-123")?, PRIVATE_DIR)?
+        let state = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move state)
+        let cfg = Config { login_dir: "login-123" }
+        let client = Shared.new_mutex(new_client(temp.path(), cfg, fake_token(1))?)
+        defer Shared.release_mutex(move client)
+        provide { FakeRemote(state), FakeDevice(state) } {
+            let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
+            assert dot.profile == cfg.login_dir
+        }
+        let f = Shared.with_mutex(state) { mut value => value.clone() }
+        assert f.refreshed && f.calls.len() == 3
+        for request in f.calls {
+            assert request.url.starts_with(API)
+            assert request.headers.contains("Authorization: Bearer ${fake_token(2_000_000_000)}")
+            for h in request.headers { assert !h.starts_with("Cookie:") }
+        }
+        assert load_config(temp.path())?.is_none()
+    }
+}

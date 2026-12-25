@@ -1,0 +1,127 @@
+namespace even_dot
+
+priv struct Sent {
+    id: str
+    created: i64
+}
+
+priv struct Candidate {
+    when: i64 = std.i64.MAX
+    order: u64 = std.u64.MAX
+    text: str = ""
+}
+
+// Pages are not necessarily in order. Keep only the first item of each
+// kind by creation time, breaking ties by its position in the response.
+priv struct Window {
+    explicit: Candidate = Candidate {}
+    plain: Candidate = Candidate {}
+    other_turn: Candidate = Candidate {}
+    seen: u64 = 0
+}
+
+priv fn earlier(a: Candidate, b: Candidate) -> bool {
+    a.when < b.when || (a.when == b.when && a.order < b.order)
+}
+
+priv fn answer(window: Window) -> str {
+    if !window.explicit.text.is_empty() { return window.explicit.text.clone() }
+    if earlier(window.plain, window.other_turn) { return window.plain.text.clone() }
+    ""
+}
+
+priv fn acknowledgement(data: str, request_id: str, own: str) -> Sent fails { Error } {
+    try {
+        let msg = document(data)?
+        let id = msg.field("id")?.as_str()?
+        if id.is_empty() || msg.str_or("request_id", "")? != request_id ||
+           msg.str_or("account_user_id", "")? != own { fail Error.Uncertain }
+        let created = std.time.parse_rfc3339(msg.field("created_at")?.as_str()?)?
+        Sent { id: move id, created: created.ns }
+    } catch { _ => fail .Uncertain }
+}
+
+priv fn picker(msg: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(meta) = msg.opt_field("message_metadata")? else { return false }
+    let .Some(card) = meta.opt_field("option_picker")? else { return false }
+    let .Some(options) = card.opt_field("options")? else { return false }
+    let count: i64 = 0
+    while options.next_elem()? is .Some(value) {
+        if value.as_str()?.trim().is_empty() { return false }
+        count += 1
+    }
+    let selected = card.i64_or("selected", -1)?
+    count > 0 && selected >= -1 && selected < count
+}
+
+priv fn consider(mut window: Window, sent: Sent, dot: Dot, msg: std.json.Cursor, created: i64)
+    fails { std.json.Bad } {
+    if created <= sent.created || msg.opt_field("deleted_at")?.is_some() { return }
+    let sender = msg.str_or("account_user_id", "")?
+    let candidate = Candidate { when: created, order: window.seen }
+    if sender == dot.own {
+        if earlier(candidate, window.other_turn) { window.other_turn = move candidate }
+        return
+    }
+    if sender != dot.sender { return }
+    let .Some(content) = msg.opt_field("content")? else { return }
+    if content.opt_field("elicitation")?.is_some() || (picker(msg) ?? false) { return }
+    candidate.text = content.str_or("text", "")?
+    if candidate.text.trim().is_empty() { return }
+    let root = msg.str_or("reply_root_message_id", "")?
+    if !root.is_empty() && root != sent.id { return }
+    let reply = msg.opt_field("reply_to")?
+    if reply is .Some(target) {
+        if target.str_or("message_id", "")? != sent.id { return }
+    }
+    if reply.is_some() || root == sent.id {
+        if earlier(candidate, window.explicit) { window.explicit = move candidate }
+    } else if earlier(candidate, window.plain) {
+        window.plain = move candidate
+    }
+}
+
+priv fn read_page(mut window: Window, dot: Dot, sent: Sent, body: str) -> str fails { Error } {
+    try {
+        let page = document(body)?
+        let .Some(items) = page.opt_field("items")? else { return "" }
+        let count: u64 = 0
+        let latest = std.i64.MIN
+        let last_id = ""
+        while items.next_elem()? is .Some(msg) {
+            count += 1
+            window.seen += 1
+            let id = msg.str_or("id", "")?
+            if id.is_empty() { continue }
+            let time = msg.str_or("created_at", "")?
+            if time.is_empty() { continue }
+            let created = std.time.parse_rfc3339(time)?.ns
+            if created > latest {
+                latest = created
+                last_id = id.clone()
+            }
+            if id != sent.id { consider(mut window, sent, dot, msg, created)? }
+        }
+        if count == 0 { return "" }
+        let next = page.str_or("next_cursor", "")?
+        if next.is_empty() && count >= 32 {
+            if last_id.is_empty() { fail Error.Uncertain }
+            return last_id
+        }
+        next
+    } catch { _ => fail .Uncertain }
+}
+
+priv fn read_reply(client: Shared<Mutex<Client>>, dot: Dot, sent: Sent, path: str, deadline: u64) -> str
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let window = Window {}
+    let after = sent.id.clone()
+    for page in 0..4 {
+        let body = api(client, dot.profile, "$path?after=${escape(after)}&limit=32", deadline)?
+        let next = read_page(mut window, dot, sent, body)?
+        if next.is_empty() { return answer(window) }
+        if next == sent.id || next == after { fail .Uncertain }
+        after = move next
+    }
+    fail .Uncertain
+}

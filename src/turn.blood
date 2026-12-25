@@ -1,0 +1,74 @@
+namespace even_dot
+
+priv const REPLY_TIMEOUT: u64 = 45 * SECOND
+priv const POLL_INTERVAL: u64 = 1_500_000_000
+
+priv shareable service Wake {
+    fn notify()
+    fn drain()
+    fn wait(timeout_ns: u64) fails { Error }
+}
+
+priv layer SignalQueue(queue: std.sync.Channel<u8>): Wake {
+    fn notify() { let _ = queue.try_send(1) }
+    fn drain() { let _ = queue.try_recv() }
+    fn wait(timeout_ns: u64) fails { Error } {
+        if queue.recv_timeout(timeout_ns) is .Err(.Closed) { fail .Uncertain }
+    }
+}
+
+@derive(std.Json)
+priv struct Text {
+    text: str
+}
+
+@derive(std.Json)
+priv struct Post {
+    content: Text
+    request_id: str
+    idempotency_token: str
+}
+
+priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadline: u64) -> str
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let uuid = std.Uuid.v4() catch { _ => fail .Uncertain }
+    let key = uuid.text()
+    let body = std.json.encode(Post {
+        content: Text { text: text.clone() }, request_id: key.clone(), idempotency_token: key.clone()
+    })
+    let path = "/messaging/rooms/${escape(dot.room)}/messages"
+    let response = api(client, dot.profile, path, deadline, body)?
+    let sent = acknowledgement(response, key, dot.own)?
+    loop {
+        // Always re-read from the acknowledgement, including after an edit
+        // or a lost signal. The WebSocket only shortens the wait.
+        Wake.drain()
+        let result = try read_reply(client, dot, sent, path, deadline)
+        match result {
+            .Ok(reply) => { if !reply.is_empty() { return reply.clone() } },
+            .Err(Error.Transport) => {}, // A transient read can safely be repeated.
+            .Err(e) => fail e,
+        }
+        Wake.wait(std.num.min(POLL_INTERVAL, remaining(deadline)?))?
+    }
+}
+
+priv fn ask(client: Shared<Mutex<Client>>, dot: Dot, dir: str, text: str) -> str
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Error } {
+    let marker = std.path.join(dir, "pending")
+    std.sys.Fs.create_dir_mode(marker, PRIVATE_DIR) catch {
+        e => {
+            if e.kind is .Exists { fail .Pending }
+            fail .Storage
+        }
+    }
+    // There is deliberately no cleanup defer here. Once delivery is possible,
+    // only a verified reply or an explicit offline resume can unlock the room.
+    errdefer std.sys.Stdio.eprintln("Dot delivery or reply uncertain. Check ChatGPT before resuming.")
+    let deadline = std.sys.Clock.now() + REPLY_TIMEOUT
+    let result = try send_and_wait(client, dot, text, deadline)
+    let _ = remaining(deadline)?
+    let .Ok(reply) = result else { fail .Uncertain }
+    std.os.rmdir(marker) catch { _ => fail .Uncertain }
+    reply
+}
