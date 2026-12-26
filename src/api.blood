@@ -2,6 +2,9 @@ namespace even_dot
 
 priv const MAX_BODY: u64 = 65536
 priv const COMPLETIONS: str = "/v1/chat/completions"
+priv const MODELS: str = "/v1/models"
+priv const REPLIES: str = "/v1/replies"
+priv const TRANSCRIBE: str = "/v1/audio/transcriptions"
 
 priv struct Request {
     method: http.Method
@@ -10,6 +13,7 @@ priv struct Request {
     query: bool = false
     headers: Vec<(str, str)> = []
     body: str = ""
+    pcm: std.bytes.Bytes = std.bytes.Bytes.new()
     oversized: bool = false
 }
 
@@ -70,13 +74,33 @@ priv fn question(body: str) -> str fails { std.json.Bad } {
     text
 }
 
-priv fn even_api(req: Request, hash: str, send: str -> Result<str, Error>) -> http.Response needs { Crypto } {
-    if !authorized(req, hash) {
-        return api_error(401, "unauthorized").with_header("WWW-Authenticate", "Bearer")
+// Even Hub runs in the phone's WebView. Only the four bearer-only endpoints
+// accept cross-origin fetches. Never grant ambient credentials or setup access.
+priv fn protected_api(req: Request, hash: str, handle: () -> http.Response) -> http.Response needs { Crypto } {
+    let known = req.path == MODELS || req.path == COMPLETIONS || req.path == REPLIES || req.path == TRANSCRIBE
+    let response = if known && req.method is .Options {
+        let method = if req.path == MODELS || req.path == REPLIES { "GET" } else { "POST" }
+        http.Response.empty(204)
+            .with_header("Access-Control-Allow-Methods", method)
+            .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Even-Dot-Turn")
+            .with_header("Access-Control-Max-Age", "600")
+    } else if !authorized(req, hash) {
+        api_error(401, "unauthorized").with_header("WWW-Authenticate", "Bearer")
+    } else if !known {
+        api_error(404, "unknown route")
+    } else {
+        handle()
     }
-    if req.path == "/v1/models" {
+    if !known { return move response }
+    response.with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Expose-Headers", "X-Even-Dot-Voice")
+}
+
+priv fn even_api(req: Request, voice: bool, send: str -> Result<str, Error>) -> http.Response {
+    if req.path == MODELS {
         if !(req.method is .Get) { return api_error(405, "method not allowed").with_header("Allow", "GET") }
         return api_json(200, r#"{"data":[{"id":"openclaw"}],"object":"list"}"#)
+            .with_header("X-Even-Dot-Voice", if voice { "1" } else { "0" })
     }
     if req.path != COMPLETIONS { return api_error(404, "unknown route") }
     if !(req.method is .Post) { return api_error(405, "method not allowed").with_header("Allow", "POST") }

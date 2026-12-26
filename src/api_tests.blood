@@ -7,9 +7,11 @@ priv fn response_text(r: http.Response) -> str {
 }
 
 priv fn api_probe(request: Request) -> http.Response needs { Crypto } {
-    even_api(request, token_hash("sample")) { text =>
-        if text == "new" { .Ok("See [answer](https://example.org/results?id=123).") }
-        else { .Err(Error.Invalid) }
+    protected_api(request, token_hash("sample")) { =>
+        even_api(request, false) { text =>
+            if text == "new" { .Ok("See [answer](https://example.org/results?id=123).") }
+            else { .Err(Error.Invalid) }
+        }
     }
 }
 

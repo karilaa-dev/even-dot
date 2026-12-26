@@ -1,10 +1,24 @@
 # even-dot
 
-Use your existing personal ChatGPT Dot as an [Even AI Custom Agent](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide).
-One instance shares one conversation across all requests. Text only. This is an
+Use your personal ChatGPT Dot with the [Even Dot app for G2](glasses/README.md)
+or as an [Even AI Custom Agent](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide).
+Both share one conversation. Only text goes to Dot. The bridge uses an
 unofficial integration with an undocumented protocol that can change or block access.
 Replies show the text of Markdown links and simple HTML anchors on the glasses.
 Standalone URLs stay visible. The original Dot conversation keeps its links.
+
+## Even Dot for G2
+
+The [official Even Hub SDK](https://hub.evenrealities.com/docs/build/device-apis)
+handles G2 microphone input, gestures and native text containers. Hold to
+speak, release to review the transcript, then tap to send. Swipe through
+the reply. While you read, the app checks for follow-ups and edits for up
+to ten minutes. Double-tap to discard a draft or go back.
+
+Use a bridge built from this revision. The Docker image includes a local
+speech recognizer. The phone needs private HTTPS access to the bridge
+and the same connection token used by Custom Agent. See the
+[build, installation and controls guide](glasses/README.md).
 
 ## Private web login
 
@@ -23,9 +37,11 @@ Dot endpoints. Only use a server you trust with broader account access.
 3. Return to the tab. Once the server verifies your Dot, select **Create
    connection token**. Select and copy it immediately. The page shows it once.
    Replacing it invalidates the old token.
-4. In **Even AI → Settings → Agent configuration → Custom agent**, use a unique
-   name, the full URL shown on the page and the Even connection token. Save
-   checks the model list. Select the agent to start chatting.
+4. For **Even Dot**, open the app on the phone, verify the server name and
+   paste the token. For **Even AI → Settings → Agent configuration → Custom
+   agent**, use a unique name, the full URL shown on the page and the same
+   connection token. Either pairing check reads the model list without
+   sending a message.
 
 ### Server configuration
 
@@ -102,7 +118,9 @@ Say **“Check Dot replies”** to see any new or edited messages for your last
 question. The bridge checks once without sending a message to Dot. You can
 repeat the check for 10 minutes after the first reply. A new question,
 restart, sign-in or token change clears the previous check. The bridge keeps
-only message IDs, timestamps and text hashes in memory for this feature.
+only message IDs, timestamps, an opaque turn ID and text hashes in memory
+for this feature. The G2 app reads a fresh copy of the current answer.
+It leaves the Custom Agent's record of which messages you have seen alone.
 
 If ChatGPT sends phone notifications for your Dot, you can also
 [mirror them to G2](https://support.evenrealities.com/hc/en-us/articles/14274501482639-Notifications).
@@ -132,13 +150,26 @@ docker run --rm --network none -v /mnt/user/appdata/even-dot:/data ghcr.io/karil
 
 ## Even API
 
-Both routes require `Authorization: Bearer <connection-token>`.
+All four routes require `Authorization: Bearer <connection-token>`. They allow
+cross-origin requests from the Even Hub runtime. Only their CORS preflights
+are unauthenticated. Setup and login do not opt into CORS.
 
-- `GET /v1/models` lists `openclaw`.
+- `GET /v1/models` lists `openclaw`. The response header
+  `X-Even-Dot-Voice` is `1` if the decoder is configured and `0` otherwise.
 - `POST /v1/chat/completions` accepts model `openclaw`, optional
   `x-openclaw-agent-id: main` and up to 64 KiB of JSON. Only the latest
   `user` text is forwarded, except for the local command `Check Dot replies`.
   The non-streaming reply is in `choices[0].message.content`.
+- `POST /v1/audio/transcriptions` accepts 0.5–30 seconds of raw mono
+  16 kHz signed 16-bit little-endian PCM as `application/octet-stream`.
+  It returns `{"text":"…"}` without asking Dot. A busy decoder returns 409,
+  an empty transcript 422 and disabled voice input 503.
+- `GET /v1/replies` returns `{"turn":"…","text":"…"}` for the last
+  question with a verified reply, including any edits and follow-ups.
+  It returns 204 when the receipt is missing, expired or for another turn.
+  The app sets `X-Even-Dot-Turn` to a fresh 64-digit hex ID on each chat
+  POST and supplies it on subsequent GETs. This correlates responses.
+  Never retry an uncertain POST, even with the same ID.
 
 ## Building and testing
 
@@ -161,10 +192,12 @@ docker build --target test .
 docker build -t even-dot .
 ```
 
-The build checks the compiler and Codex downloads against pinned SHA-256
-checksums. Tests use synthetic accounts, temporary storage and loopback HTTP
-and WebSocket servers. The Docker test stage runs the suite both normally and
-under ThreadSanitizer without an external network.
+The build checks compiler, Codex, whisper.cpp and model downloads against
+pinned SHA-256 checksums. The bundled x86-64 speech decoder uses AVX2,
+BMI2, FMA and F16C. On older CPUs, disable voice or build a compatible
+native decoder. Tests use synthetic accounts, temporary storage and loopback
+HTTP and WebSocket servers. The Docker test stage runs the suite both
+normally and under ThreadSanitizer without an external network.
 
 ### Native Linux
 
@@ -186,6 +219,15 @@ The binary accepts `DATA_DIR` (default `/data`, mode 0700) and `PORT` (default
 `./even-dot` with the private web login settings above. Device login and
 renewal also require `codex-app-server` 0.177.1 on `PATH`. The Docker image
 includes it under the [Apache 2.0 license](licenses/codex-LICENSE).
+
+Native voice input is opt-in. Install the CPU `whisper-cli` from
+[whisper.cpp v1.9.6](https://github.com/ggml-org/whisper.cpp/tree/v1.9.6)
+on `PATH` and set `WHISPER_MODEL` to the absolute path of a readable,
+regular model file. The [Dockerfile](Dockerfile) pins the multilingual
+`base-q5_1` model and enables it by default. Set `WHISPER_MODEL` to an empty
+string to disable speech. Each transcription runs a separate local process
+with a 35-second deadline. Audio and text travel over pipes and are never
+written to the data directory.
 
 Existing private data directories retain the same configuration format,
 profile names, connection-token hashes and pending markers. Stop the running

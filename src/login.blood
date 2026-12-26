@@ -41,6 +41,8 @@ priv struct Portal {
     csrf: str = ""
     cancelled: bool = false
     in_turn: bool = false
+    speech: Speech = Speech {}
+    transcribing: bool = false
     recent: Option<Receipt> = .None
     stopping: bool = false
     login_deadline: u64 = 0

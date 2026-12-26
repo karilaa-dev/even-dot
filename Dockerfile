@@ -10,6 +10,26 @@ RUN set -eu; case "$TARGETARCH" in \
     echo "$sha  /server.tar.gz" | sha256sum -c -; \
     tar -xzf /server.tar.gz "$name"; mv "$name" /codex-app-server
 
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS speech
+ARG BUILDARCH
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake curl g++ make
+RUN set -eu; \
+    curl -fsSL --retry 3 https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.6 -o /source.tar.gz; \
+    echo "7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445  /source.tar.gz" | sha256sum -c -; \
+    mkdir /source; tar -xzf /source.tar.gz --strip-components=1 -C /source
+RUN set -eu; if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+      case "$TARGETARCH" in amd64) arch=x86_64; cross=x86-64 ;; arm64) arch=aarch64; cross=aarch64 ;; *) exit 1 ;; esac; \
+      apt-get install -y --no-install-recommends "g++-$cross-linux-gnu"; \
+      set -- -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR="$arch" \
+        -DCMAKE_C_COMPILER="$arch-linux-gnu-gcc" -DCMAKE_CXX_COMPILER="$arch-linux-gnu-g++"; \
+    fi; \
+    cmake -S /source -B /build "$@" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF; \
+    cmake --build /build --target whisper-cli --parallel 4
+RUN curl -fsSL --retry 3 https://huggingface.co/ggerganov/whisper.cpp/resolve/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-base-q5_1.bin -o /base.bin \
+    && echo "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898  /base.bin" | sha256sum -c -
+
 FROM --platform=$BUILDPLATFORM debian:trixie-slim AS compiler
 ARG BUILDARCH
 ENV PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
@@ -50,13 +70,16 @@ RUN --network=none set -eu; case "$TARGETARCH" in amd64) target=linux-x64 ;; arm
     blood build --release --target "$target" -o /even-dot; mkdir -m 0700 /data
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /even-dot /even-dot
 COPY --from=build --chown=10001:10001 --chmod=0700 /data /data
 COPY LICENSE NOTICE /licenses/
 COPY licenses/ /licenses/
 COPY --from=auth /codex-app-server /usr/local/bin/codex-app-server
+COPY --from=speech /build/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=speech /base.bin /opt/whisper/base.bin
+ENV WHISPER_MODEL=/opt/whisper/base.bin
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/even-dot"]

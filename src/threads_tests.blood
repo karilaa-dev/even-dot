@@ -16,7 +16,7 @@ priv fn release_test_worker(move w: TestWorker) needs { std.sys.Net } {
 }
 
 priv fn test_connection(w: TestWorker, queues: Channels)
-    needs { std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
+    needs { std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, Crypto } {
     provide { FakeRemote(w.fixture), FakeDevice(w.fixture), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
         let fd = queues.sockets.recv() catch { std.sync.ChannelClosed {} => return }
         defer std.sys.Net.close_quiet(move fd)
@@ -36,7 +36,7 @@ priv fn first_read(w: TestWorker) -> bool needs { std.sys.Clock } {
 }
 
 priv fn exercise_busy_turn(w: TestWorker, queues: Channels) -> bool
-    needs { std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
+    needs { std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, Crypto } {
     provide { FakeRemote(w.fixture), FakeDevice(w.fixture), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
         let req = model_request("key")
         let models = route(w.state, w.client, req)

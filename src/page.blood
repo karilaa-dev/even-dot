@@ -55,7 +55,7 @@ priv fn setup_page(p: Portal, key: str = "") -> str {
     let out = PAGE_HEAD.clone()
     let s = p.status.clone()
     let stage = if s.busy { "Signing in" } else if s.paired { "Token active" }
-        else if s.connected { "Pair Even AI" } else { "Private setup" }
+        else if s.connected { "Pair glasses" } else { "Private setup" }
     let title = if s.busy { "Approve sign-in" } else if s.connected { "Your Dot is connected" } else { "Connect your Dot" }
     if s.busy {
         let seconds: u64 = if s.code.is_empty() { 2 } else { 5 }
@@ -74,17 +74,18 @@ priv fn setup_page(p: Portal, key: str = "") -> str {
         }
         out.push(action_form("cancel", "Cancel sign-in", p.csrf, true))
     } else if !s.connected {
-        out.push("<p>Link your primary ChatGPT Dot to Even AI. You’ll approve a device code on OpenAI’s website, then return here to pair your glasses.</p>")
+        out.push("<p>Link your primary ChatGPT Dot to your glasses. You’ll approve a device code on OpenAI’s website, then return here to pair.</p>")
         out.push(action_form("start", "Sign in with ChatGPT", p.csrf))
         out.push("<aside>This personal bridge uses Codex device sign-in. The session can access more than your Dot. Only continue on a server you trust.</aside>")
     } else {
-        out.push("<p>In Even AI, open Settings → Agent configuration → Custom agent. Choose a unique name and enter these details.</p>")
+        out.push("<p>For the Even Dot app, check that the server name matches, then paste your connection token into Even Dot on your phone.</p>")
+        out.push("<p>For Even AI’s built-in Custom agent, enter this URL and the same token in Settings → Agent configuration.</p>")
         out.push("<label for=\"endpoint\">Chat Completions URL</label>")
         out.push("<div class=\"row\"><input id=\"endpoint\" readonly value=\"https://${html.escape_attr(p.web.host)}$COMPLETIONS\"></div>")
         if !key.is_empty() {
             out.push("<label for=\"token\">Even connection token</label>")
             out.push("<div class=\"row\"><input id=\"token\" readonly autocomplete=\"off\" value=\"${html.escape_attr(key)}\"></div>")
-            out.push("<p class=\"helper\">Select and copy the token now. It’s shown only once. Tap Save in Even App to test the connection.</p>")
+            out.push("<p class=\"helper\">Select and copy the token now. It’s shown only once. Pairing checks your connection without sending a message.</p>")
             out.push("<a class=\"action\" href=\"/login\">Done</a>")
         } else {
             if s.paired {

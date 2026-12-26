@@ -81,7 +81,7 @@ priv fn read_request(socket: std.os.Fd, start: u64) -> Request
     needs { std.os.Libc, std.sys.Net, std.sys.Clock } fails { Rejected } {
     let rx = std.bytes.Bytes.new()
     let scanned: u64 = 0
-    let limits = http.ConnLimits { max_head: 16384, max_headers: 256, max_body: MAX_BODY }
+    let limits = http.ConnLimits { max_head: 16384, max_headers: 256, max_body: MAX_PCM }
     let (head, end) = loop {
         receive(socket, mut rx, start + 5 * SECOND)?
         match http.next_head(rx, mut scanned, limits) {
@@ -92,7 +92,9 @@ priv fn read_request(socket: std.os.Fd, start: u64) -> Request
     }
     let peer = peer_address(socket) ?? ""
     let req = request_head(rx, head, peer)?
-    if head.content_length > MAX_BODY {
+    let audio = req.path == TRANSCRIBE && req.method is .Post
+    let limit = if audio { MAX_PCM } else { MAX_BODY }
+    if head.content_length > limit {
         req.oversized = true
         return req
     }
@@ -110,7 +112,7 @@ priv fn read_request(socket: std.os.Fd, start: u64) -> Request
         loop {
             wire += rx.len() - offset
             if wire > 1_048_576 { fail Rejected { status: 413 } }
-            let _ = decoder.feed_bounded(rx.view_range(offset, rx.len()), mut body, MAX_BODY) catch {
+            let _ = decoder.feed_bounded(rx.view_range(offset, rx.len()), mut body, limit) catch {
                 http.BodyTooLarge { .. } => {
                     req.oversized = true
                     return req
@@ -122,11 +124,14 @@ priv fn read_request(socket: std.os.Fd, start: u64) -> Request
             offset = 0
             receive(socket, mut rx, deadline)?
         }
-        req.body = body.to_str() catch { _ => fail Rejected { status: 400 } }
+        if audio { req.pcm = move body }
+        else { req.body = body.to_str() catch { _ => fail Rejected { status: 400 } } }
     } else {
         while rx.len() - end < head.content_length { receive(socket, mut rx, deadline)? }
-        req.body = std.text.from_utf8_slice(rx.view_range(end, end + head.content_length)) catch {
-            _ => fail Rejected { status: 400 },
+        let body = rx.view_range(end, end + head.content_length)
+        if audio { req.pcm.push_bytes(body) }
+        else {
+            req.body = std.text.from_utf8_slice(body) catch { _ => fail Rejected { status: 400 } }
         }
     }
     req
@@ -135,7 +140,7 @@ priv fn read_request(socket: std.os.Fd, start: u64) -> Request
 // Serve one request per connection, with the socket deadline independent of
 // Dot delivery. A disconnected phone cannot cancel a send already in progress.
 priv fn handle(socket: std.os.Fd, state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>)
-    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
+    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, Crypto } {
     let start = std.sys.Clock.now()
     std.sys.Net.set_nonblocking(socket, true) catch { std.sys.IoError { .. } => return }
     let head_only = false

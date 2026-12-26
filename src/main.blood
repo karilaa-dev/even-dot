@@ -58,6 +58,14 @@ priv fn run() -> u8
             _ => return report_error("Cannot discover primary Dot. Check connectivity, credentials and Dot selection."),
         }
     }
+    let model = env("WHISPER_MODEL")
+    if !model.is_empty() {
+        let whisper = std.sys.which("whisper-cli", .BinaryOnly) ?? ""
+        if !whisper.starts_with("/") || !valid_model(model) {
+            return report_error("Voice input needs whisper-cli and an absolute WHISPER_MODEL file path.")
+        }
+        portal.speech = Speech { binary: move whisper, model: move model }
+    }
     serve(port, move portal, move client, binary) catch { _ => return report_error("Cannot serve on the configured port.") }
     0
 }

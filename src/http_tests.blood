@@ -2,8 +2,8 @@ namespace even_dot
 
 // Exercise the actual request parser, peer address, router and response writer
 // over loopback. Only calls beyond the bridge are replaced by the fixture.
-priv fn round_trip(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, wire: str) -> str
-    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto }
+priv fn round_trip(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, wire: [u8]) -> str
+    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, Crypto }
     fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -41,6 +41,7 @@ test "wire requests enforce the API boundary and complete a chunked turn" {
             let post = "POST $COMPLETIONS $host$auth"
             let models = round_trip(state, client, "$get$auth\r\n")?
             assert models.starts_with("HTTP/1.1 200 ") && models.contains("openclaw")
+            assert models.contains("X-Even-Dot-Voice: 0")
             assert round_trip(state, client, "$get$auth$auth\r\n")?.starts_with("HTTP/1.1 401 ")
             assert round_trip(state, client, "GET /login $host\r\n")?.starts_with("HTTP/1.1 401 ")
             assert round_trip(state, client, "${post}Content-Length: 65537\r\n\r\n")?.starts_with("HTTP/1.1 413 ")
@@ -57,6 +58,12 @@ test "wire requests enforce the API boundary and complete a chunked turn" {
             assert !std.sys.Fs.exists(temp.join("pending")?)?
             let totals = Shared.with_mutex(f) { mut value => (value.sends, value.reads) }
             assert totals == (1, 1)
+            let latest = round_trip(state, client, "GET $REPLIES $host$auth\r\n")?
+            assert latest.starts_with("HTTP/1.1 200 ")
+            let receipt = Shared.with_mutex(state) { mut value => value.recent.clone() }
+            let .Some(saved) = receipt else { assert false; return }
+            assert hex_digest(saved.turn)
+            assert latest.ends_with("{\"turn\":\"${saved.turn}\",\"text\":\"hi\"}")
         }
     }
 }
@@ -130,6 +137,91 @@ test "Check Dot replies fetches only later text and edits without sending or res
             std.sys.Clock.sleep(std.time.Duration { ns: CHECK_WINDOW.to_i64() })
             assert round_trip(state, client, check)?.contains("No recent Dot question")
             assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 5)
+            assert !std.sys.Fs.exists(temp.join("pending")?)?
+        }
+    }
+}
+
+test "Even Hub preflights and bearer errors are readable only on the public API routes" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            let (p, c) = startup(temp.path(), private_web()?)?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let host = "HTTP/1.1\r\nHost: dot.test\r\nOrigin: null\r\n"
+            for path in [MODELS, COMPLETIONS, REPLIES, TRANSCRIBE] {
+                let verb = if path == REPLIES || path == MODELS { "GET" } else { "POST" }
+                let wire = "OPTIONS $path ${host}Access-Control-Request-Method: $verb\r\nAccess-Control-Request-Headers: authorization, content-type\r\n\r\n"
+                let preflight = round_trip(state, client, wire)?
+                assert preflight.starts_with("HTTP/1.1 204 ")
+                assert preflight.contains("Access-Control-Allow-Origin: *")
+                assert preflight.contains("Access-Control-Allow-Methods: $verb")
+                assert preflight.contains("Authorization, Content-Type, X-Even-Dot-Turn")
+                assert !preflight.contains("Allow-Credentials")
+                let denied = round_trip(state, client, "$verb $path $host\r\n")?
+                assert denied.starts_with("HTTP/1.1 401 ") && denied.contains("Access-Control-Allow-Origin: *")
+            }
+            for path in ["/", "/login", "/login/status", "/login/token", "/v1/unknown"] {
+                for verb in ["OPTIONS", "GET", "POST"] {
+                    let denied = round_trip(state, client, "$verb $path $host\r\n")?
+                    assert !denied.contains("Access-Control-")
+                }
+            }
+            assert (Shared.with_mutex(f) { mut fixture => fixture.calls.len() }) == 0
+        }
+    }
+}
+
+test "G2 snapshots recover lost replies, replace edits and never consume the agent's check" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test, PollOnly } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let turn = std.text.repeat("a", 64)
+            let field = "X-Even-Dot-Turn: $turn\r\n"
+            let get = "GET $REPLIES HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\n$field\r\n"
+            assert round_trip(state, client, get)?.starts_with("HTTP/1.1 204 ")
+            let ask = chat_request("hello").replace("Content-Length", "${field}Content-Length")
+            for invalid in ["", "-", "bad", std.text.repeat("z", 64)] {
+                assert round_trip(state, client, ask.replace(turn, invalid))?.starts_with("HTTP/1.1 400 ")
+            }
+            assert round_trip(state, client, ask.replace(field, "$field$field"))?.starts_with("HTTP/1.1 400 ")
+            assert round_trip(state, client, ask)?.starts_with("HTTP/1.1 200 ")
+            assert round_trip(state, client, get.replace(turn, std.text.repeat("b", 64)))?.starts_with("HTTP/1.1 204 ")
+            assert round_trip(state, client, get)?.ends_with("{\"turn\":\"$turn\",\"text\":\"hi\"}")
+            Shared.with_mutex(f) { mut fixture =>
+                fixture.status_once = 500
+                fixture.page = ANSWER_JSON.replace("hi", "[edited](https://example.org)")
+            }
+            assert round_trip(state, client, get)?.starts_with("HTTP/1.1 502 ")
+            let edited = round_trip(state, client, get)?
+            assert edited.ends_with("{\"turn\":\"$turn\",\"text\":\"edited\"}")
+            assert round_trip(state, client, get.replace(field, ""))?.ends_with("\"text\":\"edited\"}")
+            let check = chat_request("Check Dot replies")
+            assert round_trip(state, client, check)?.contains("\"content\":\"edited\"")
+            assert round_trip(state, client, check)?.contains("No new Dot replies yet.")
+            assert round_trip(state, client, get)?.ends_with("\"text\":\"edited\"}")
+            std.sys.Clock.sleep(std.time.Duration { ns: CHECK_WINDOW.to_i64() })
+            assert round_trip(state, client, get)?.starts_with("HTTP/1.1 204 ")
+            assert (Shared.with_mutex(f) { mut fixture => fixture.sends }) == 1
             assert !std.sys.Fs.exists(temp.join("pending")?)?
         }
     }

@@ -17,3 +17,15 @@ https://github.com/openai/codex/releases/tag/rust-v0.177.1
 See licenses/codex-LICENSE and licenses/codex-NOTICE for its terms.
 The image uses Debian's dynamically linked libraries, including libcurl and
 OpenSSL. Debian package notices are in /usr/share/doc/*/copyright.
+
+For voice input the image bundles the whisper.cpp CPU CLI, v1.9.6.
+Copyright (c) 2023-2026 The ggml authors, MIT License.
+https://github.com/ggml-org/whisper.cpp/tree/v1.9.6
+See licenses/whisper-cpp-LICENSE.
+The quantized multilingual Whisper base model is from
+https://huggingface.co/ggerganov/whisper.cpp/blob/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-base-q5_1.bin
+Copyright (c) 2022 OpenAI, MIT License. See licenses/whisper-LICENSE.
+
+The separate Even Dot glasses package uses @evenrealities/even_hub_sdk
+and @evenrealities/pretext under the MIT License. Version pins are in
+glasses/package-lock.json. The package includes its own license notices.

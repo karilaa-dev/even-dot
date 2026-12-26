@@ -1,0 +1,79 @@
+namespace even_dot
+
+// Even Hub delivers mono, 16 kHz signed PCM16 LE. Only this endpoint
+// accepts binary data. Bound each capture and run at most one decoder.
+priv const PCM_RATE: u64 = 32000
+priv const MAX_PCM: u64 = 30 * PCM_RATE
+
+priv struct Speech {
+    binary: str = ""
+    model: str = ""
+}
+
+priv fn valid_model(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") { return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File && st.len > 0
+}
+
+priv fn wav_header(size: u64) -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.with_capacity(44)
+    h.push_str("RIFF")
+    h.push_u32_le((36 + size).to_u32())
+    h.push_str("WAVEfmt ")
+    h.push_u32_le(16)
+    h.push_u16_le(1)
+    h.push_u16_le(1)
+    h.push_u32_le(16000)
+    h.push_u32_le(PCM_RATE.to_u32())
+    h.push_u16_le(2)
+    h.push_u16_le(16)
+    h.push_str("data")
+    h.push_u32_le(size.to_u32())
+    h
+}
+
+// Use only a server-configured executable and model. Construct the WAV
+// header ourselves and use private pipes for both audio and transcript.
+priv fn whisper(speech: Speech, pcm: [u8]) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(speech.binary)
+    cmd.args = ["-m", speech.model.clone(), "-l", "auto", "-nt", "-np", "-ng", "-sns", "-otxt", "-of", "-", "-f", "-"]
+    cmd.env = .Some(["LANG=C.UTF-8"])
+    cmd.timeout_ns = 35 * SECOND
+    let pipes = std.sys.SpawnOptions.piped()
+    pipes.stderr = .Null
+    let child = std.sys.spawn_io(cmd, pipes) catch { _ => fail .Provider }
+    try {
+        child.write_all(wav_header(pcm.len))?
+        child.write_all(pcm)?
+    } catch {
+        _ => {
+            std.sys.IoChild.abort(move child)
+            fail .Provider
+        }
+    }
+    let result = std.sys.IoChild.close(move child) catch { _ => fail .Provider }
+    if result.status != (std.sys.Exit.Code { code: 0 }) || result.stdout.len() > MAX_BODY { fail .Provider }
+    result.stdout.trim()
+}
+
+priv fn transcribe(state: Shared<Mutex<Portal>>, req: Request, hash: str) -> http.Response needs { std.sys.Process } {
+    if !(req.method is .Post) { return api_error(405, "method not allowed").with_header("Allow", "POST") }
+    if req.oversized || req.pcm.len() > MAX_PCM { return api_error(413, "audio exceeds 30 seconds") }
+    if !header(req, "Content-Type").eq_ignore_ascii_case("application/octet-stream") ||
+       req.pcm.len() < PCM_RATE / 2 || req.pcm.len() % 2 != 0 {
+        return api_error(400, "expected 0.5 to 30 seconds of mono 16 kHz PCM16 LE")
+    }
+    let config = Shared.with_mutex(state) { mut p =>
+        if p.transcribing || p.stopping || hash != p.cfg.token_sha256 { return Option.None }
+        p.transcribing = true
+        Option.Some(p.speech.clone())
+    }
+    let .Some(speech) = config else { return api_error(409, "transcription busy") }
+    defer { Shared.with_mutex(state) { mut p => p.transcribing = false } }
+    if speech.model.is_empty() { return api_error(503, "voice input disabled") }
+    let .Ok(text) = (try whisper(speech, req.pcm)) else { return api_error(502, "transcription failed") }
+    if !(Shared.with_mutex(state) { mut p => p.cfg.token_sha256 == hash }) { return api_error(401, "unauthorized") }
+    if text.is_empty() { return api_error(422, "no speech detected") }
+    api_json(200, std.json.encode(Text { text: move text }))
+}
