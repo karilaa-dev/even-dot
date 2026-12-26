@@ -1,33 +1,65 @@
 namespace even_dot
 
+priv const MAX_MESSAGES: u64 = 4 * 32 // Four pages per question.
+
 priv struct Sent {
     id: str
     created: i64
 }
 
+// Only the latest question is available for a voice check. Keep IDs and
+// content digests in memory so an edit can be distinguished from a repeat.
+priv struct Shown {
+    id: str
+    hash: [u8; 32]
+}
+
+priv struct Receipt {
+    sent: Sent
+    shown: Vec<Shown> = []
+    expires: u64 = 0
+}
+
 priv struct Candidate {
-    when: i64 = std.i64.MAX
-    order: u64 = std.u64.MAX
+    id: str
+    when: i64
+    own: bool = false
+    linked: bool = false
+    parent: str = ""
+    root: str = ""
     text: str = ""
 }
 
-// Pages are not necessarily in order. Keep only the first item of each
-// kind by creation time, breaking ties by its position in the response.
+// Replace repeated IDs on overlapping pages, preserving order for equal times.
 priv struct Window {
-    explicit: Candidate = Candidate {}
-    plain: Candidate = Candidate {}
-    other_turn: Candidate = Candidate {}
-    seen: u64 = 0
+    items: Vec<Candidate> = []
 }
 
-priv fn earlier(a: Candidate, b: Candidate) -> bool {
-    a.when < b.when || (a.when == b.when && a.order < b.order)
-}
-
-priv fn answer(window: Window) -> str {
-    if !window.explicit.text.is_empty() { return window.explicit.text.clone() }
-    if earlier(window.plain, window.other_turn) { return window.plain.text.clone() }
-    ""
+priv fn unseen_text(window: Window, mut shown: Vec<Shown>) -> str needs { Crypto } fails { Error } {
+    let out = ""
+    let another_turn = false
+    for part in window.items {
+        if part.own {
+            another_turn = true
+            continue
+        }
+        // A burst can mix direct replies, replies to earlier Dot messages
+        // and plain text. After a new user turn, require an explicit link.
+        if another_turn && !part.linked { continue }
+        if !part.root.is_empty() && !(shown.any { item => item.id == part.root }) { continue }
+        if !part.parent.is_empty() && !(shown.any { item => item.id == part.parent }) { continue }
+        let hash = digest(part.text)
+        if (shown.find_index { item => item.id == part.id }) is .Some(i) {
+            if shown[i].hash == hash { continue }
+            shown[i].hash = hash
+        } else {
+            if shown.len() >= MAX_MESSAGES { fail .Uncertain }
+            shown.push(Shown { id: part.id.clone(), hash })
+        }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(part.text)
+    }
+    out
 }
 
 priv fn acknowledgement(data: str, request_id: str, own: str) -> Sent fails { Error } {
@@ -54,31 +86,26 @@ priv fn picker(msg: std.json.Cursor) -> bool fails { std.json.Bad } {
     count > 0 && selected >= -1 && selected < count
 }
 
-priv fn consider(mut window: Window, sent: Sent, dot: Dot, msg: std.json.Cursor, created: i64)
+priv fn candidate(sent: Sent, dot: Dot, msg: std.json.Cursor, id: str, created: i64) -> Option<Candidate>
     fails { std.json.Bad } {
-    if created <= sent.created || msg.opt_field("deleted_at")?.is_some() { return }
+    if created <= sent.created || msg.opt_field("deleted_at")?.is_some() { return .None }
     let sender = msg.str_or("account_user_id", "")?
-    let candidate = Candidate { when: created, order: window.seen }
-    if sender == dot.own {
-        if earlier(candidate, window.other_turn) { window.other_turn = move candidate }
-        return
-    }
-    if sender != dot.sender { return }
-    let .Some(content) = msg.opt_field("content")? else { return }
-    if content.opt_field("elicitation")?.is_some() || (picker(msg) ?? false) { return }
-    candidate.text = content.str_or("text", "")?
-    if candidate.text.trim().is_empty() { return }
+    if sender == dot.own { return .Some(Candidate { id: id.clone(), when: created, own: true }) }
+    if sender != dot.sender { return .None }
+    let .Some(content) = msg.opt_field("content")? else { return .None }
+    if content.opt_field("elicitation")?.is_some() || (picker(msg) ?? false) { return .None }
+    let text = content.str_or("text", "")?
+    if text.trim().is_empty() { return .None }
     let root = msg.str_or("reply_root_message_id", "")?
-    if !root.is_empty() && root != sent.id { return }
-    let reply = msg.opt_field("reply_to")?
-    if reply is .Some(target) {
-        if target.str_or("message_id", "")? != sent.id { return }
+    let part = Candidate { id: id.clone(), when: created, text: move text, linked: root == sent.id }
+    if !part.linked { part.root = move root }
+    if msg.opt_field("reply_to")? is .Some(target) {
+        let parent = target.str_or("message_id", "")?
+        if parent.is_empty() { return .None }
+        if parent == sent.id { part.linked = true }
+        else { part.parent = move parent }
     }
-    if reply.is_some() || root == sent.id {
-        if earlier(candidate, window.explicit) { window.explicit = move candidate }
-    } else if earlier(candidate, window.plain) {
-        window.plain = move candidate
-    }
+    .Some(move part)
 }
 
 priv fn read_page(mut window: Window, dot: Dot, sent: Sent, body: str) -> str fails { Error } {
@@ -90,18 +117,35 @@ priv fn read_page(mut window: Window, dot: Dot, sent: Sent, body: str) -> str fa
         let last_id = ""
         while items.next_elem()? is .Some(msg) {
             count += 1
-            window.seen += 1
             let id = msg.str_or("id", "")?
             if id.is_empty() { continue }
             let time = msg.str_or("created_at", "")?
-            if time.is_empty() { continue }
+            if time.is_empty() {
+                if msg.opt_field("deleted_at")?.is_some() {
+                    window.items.retain { item => item.id != id }
+                }
+                continue
+            }
             let created = std.time.parse_rfc3339(time)?.ns
             if created > latest {
                 latest = created
                 last_id = id.clone()
             }
-            if id != sent.id { consider(mut window, sent, dot, msg, created)? }
+            if id == sent.id { continue }
+            let index = window.items.find_index { item => item.id == id }
+            if candidate(sent, dot, msg, id, created)? is .Some(part) {
+                if index is .Some(i) {
+                    window.items[i] = move part
+                } else {
+                    if window.items.len() >= MAX_MESSAGES { fail Error.Uncertain }
+                    window.items.push(move part)
+                }
+            } else if index is .Some(i) {
+                // A deletion or an edit into an interactive card retracts text.
+                let _ = window.items.remove(i)?
+            }
         }
+        window.items.sort_by_key { item => item.when }
         if count == 0 { return "" }
         let next = page.str_or("next_cursor", "")?
         if next.is_empty() && count >= 32 {
@@ -112,15 +156,16 @@ priv fn read_page(mut window: Window, dot: Dot, sent: Sent, body: str) -> str fa
     } catch { _ => fail .Uncertain }
 }
 
-priv fn read_reply(client: Shared<Mutex<Client>>, dot: Dot, sent: Sent, path: str, deadline: u64) -> str
-    needs { Remote, Device, std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn read_reply(client: Shared<Mutex<Client>>, dot: Dot, mut receipt: Receipt, deadline: u64) -> str
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
+    let path = "/messaging/rooms/${escape(dot.room)}/messages"
     let window = Window {}
-    let after = sent.id.clone()
+    let after = receipt.sent.id.clone()
     for page in 0..4 {
         let body = api(client, dot.profile, "$path?after=${escape(after)}&limit=32", deadline)?
-        let next = read_page(mut window, dot, sent, body)?
-        if next.is_empty() { return answer(window) }
-        if next == sent.id || next == after { fail .Uncertain }
+        let next = read_page(mut window, dot, receipt.sent, body)?
+        if next.is_empty() { return unseen_text(window, mut receipt.shown)? }
+        if next == receipt.sent.id || next == after { fail .Uncertain }
         after = move next
     }
     fail .Uncertain

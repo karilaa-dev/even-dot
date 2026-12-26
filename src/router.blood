@@ -76,16 +76,30 @@ priv fn secure_page(move response: http.Response) -> http.Response {
 }
 
 priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, text: str) -> str
-    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Error } {
-    let (dot, dir) = Shared.with_mutex(state) { mut p =>
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } fails { Error } {
+    let check = checks_replies(text)
+    let (dot, dir, recent) = Shared.with_mutex(state) { mut p =>
         if p.in_turn || p.stopping { fail Error.Pending }
         if hash != p.cfg.token_sha256 { fail Error.Invalid }
         let .Some(active) = p.active else { fail Error.Login }
         p.in_turn = true
-        (active.clone(), p.dir.clone())
+        if !check { p.recent = .None }
+        if p.recent is .Some(receipt) {
+            if std.sys.Clock.now() >= receipt.expires { p.recent = .None }
+        }
+        (active.clone(), p.dir.clone(), p.recent.clone())
     }
     defer { Shared.with_mutex(state) { mut p => p.in_turn = false } }
-    ask(client, dot, dir, text)?
+    let reply = if check {
+        let .Some(previous) = recent else { return "No recent Dot question to check." }
+        check_replies(client, dot, move previous)?
+    } else {
+        ask(client, dot, dir, text)?
+    }
+    Shared.with_mutex(state) { mut p =>
+        if p.cfg.token_sha256 == hash { p.recent = .Some(reply.receipt.clone()) }
+    }
+    reply.text
 }
 
 priv fn route(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, req: Request) -> http.Response

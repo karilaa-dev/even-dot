@@ -41,6 +41,7 @@ priv struct Portal {
     csrf: str = ""
     cancelled: bool = false
     in_turn: bool = false
+    recent: Option<Receipt> = .None
     stopping: bool = false
     login_deadline: u64 = 0
 }
@@ -67,6 +68,7 @@ priv fn verified(dir: str, cfg: Config, access: str, deadline: u64) -> Connectio
 }
 
 priv fn activate(mut p: Portal, connection: Connection) {
+    p.recent = .None
     p.active = .Some(connection.dot.clone())
     p.cfg = connection.client.cfg.clone()
     p.status = LoginStatus { connected: true, paired: !p.cfg.token_sha256.is_empty() }
@@ -139,6 +141,7 @@ priv fn issue_token(mut p: Portal) -> str needs { std.sys.Random, std.sys.Fs, Cr
     cfg.token_sha256 = token_hash(key)
     save_config(p.dir, cfg)?
     p.cfg = move cfg
+    p.recent = .None
     p.status.paired = true
     key
 }

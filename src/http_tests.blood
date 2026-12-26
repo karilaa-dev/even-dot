@@ -86,3 +86,51 @@ test "owner identity comes from the loopback peer independently of forwarding he
         }
     }
 }
+
+priv fn chat_request(text: str) -> str {
+    let body = QUESTION.replace("new", text)
+    "POST $COMPLETIONS HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+test "Check Dot replies fetches only later text and edits without sending or reserving a new turn" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test, PollOnly } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let check = chat_request("Check Dot replies.")
+            let start = std.sys.Clock.now()
+            assert round_trip(state, client, check)?.contains("No recent Dot question")
+            assert round_trip(state, client, chat_request("hello"))?.contains(r#""content":"hi""#)
+            assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 1)
+            assert round_trip(state, client, check.replace("Bearer key", "Bearer bad"))?.starts_with("HTTP/1.1 401 ")
+            assert round_trip(state, client, check)?.contains("No new Dot replies yet.")
+            Shared.with_mutex(f) { mut value =>
+                value.status_once = 500
+                value.page = r#"{"items":[
+                    {"id":"answer","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"hi"}},
+                    {"id":"followup","created_at":"2026-01-01T00:00:03Z","account_user_id":"bot","reply_to":{"message_id":"answer"},"content":{"text":"[more](https://example.invalid)"}}
+                ]}"#
+            }
+            assert round_trip(state, client, check)?.starts_with("HTTP/1.1 502 ")
+            assert round_trip(state, client, check)?.contains(r#""content":"more""#)
+            assert round_trip(state, client, check)?.contains("No new Dot replies yet.")
+            Shared.with_mutex(f) { mut value => value.page = SECOND_JSON.replace("more", "updated") }
+            assert round_trip(state, client, check)?.contains(r#""content":"updated""#)
+            assert std.sys.Clock.now() == start
+            std.sys.Clock.sleep(std.time.Duration { ns: CHECK_WINDOW.to_i64() })
+            assert round_trip(state, client, check)?.contains("No recent Dot question")
+            assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 5)
+            assert !std.sys.Fs.exists(temp.join("pending")?)?
+        }
+    }
+}

@@ -5,6 +5,8 @@ priv const DETAILS_JSON: str = r#"{"status":"active","id":"primary","messaging_r
 priv const ROOM_JSON: str = r#"{"type":"DM","app_source":"chatgpt:messaging","id":"dm","aeon_id":"primary","members":[{"account_user_id":"me"},{"account_user_id":"bot","aeon_id":"primary"}]}"#
 priv const ANSWER_JSON: str = r#"{"items":[{"id":"answer","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"hi"}}]}"#
 
+priv const SECOND_JSON: str = r#"{"items":[{"id":"followup","created_at":"2026-01-01T00:00:03Z","account_user_id":"bot","content":{"text":"more"}}]}"#
+
 test "primary selection, profile, verified members, and persisted room binding" {
     provide { Crypto } {
         let id = identity(fake_token(42))?
@@ -31,32 +33,85 @@ test "primary selection, profile, verified members, and persisted room binding" 
 }
 
 test "ignore stale, deleted, foreign and interactive replies across pages" {
-    let dot = Dot { room: "dm", own: "me", sender: "bot", profile: "" }
-    let sent = Sent { id: "sent", created: std.time.parse_rfc3339("2026-01-01T00:00:01Z")?.ns }
-    let window = Window {}
-    let page = r#"{"next_cursor":"next","items":[
-        {"id":"stale","created_at":"2026-01-01T00:00:00Z","account_user_id":"bot","content":{"text":"stale"}},
-        {"id":"sent","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"echo"}},
-        {"id":"foreign","created_at":"2026-01-01T00:00:02Z","account_user_id":"other","content":{"text":"foreign"}},
-        {"id":"gone","created_at":"2026-01-01T00:00:02Z","deleted_at":"2026-01-01T00:00:03Z","account_user_id":"bot","content":{"text":"deleted"}},
-        {"id":"card","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"approval","elicitation":{}}},
-        {"id":"pick","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","message_metadata":{"option_picker":{"options":["one"]}},"content":{"text":"picker"}},
-        {"id":"blank","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":" "}},
-        {"id":"else","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","reply_to":{"message_id":"old"},"content":{"text":"unrelated"}},
-        {"id":"thread","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","reply_root_message_id":"old","content":{"text":"wrong thread"}}
-    ]}"#
-    assert read_page(mut window, dot, sent, page)? == "next"
-    assert answer(window).is_empty()
-    let later = r#"{"items":[
-        {"id":"later","created_at":"2026-01-01T00:00:04Z","account_user_id":"bot","content":{"text":"later"}},
-        {"id":"first","created_at":"2026-01-01T01:00:03.001+01:00","account_user_id":"bot","content":{"text":"first"}}
-    ]}"#
-    assert read_page(mut window, dot, sent, later)?.is_empty()
-    assert answer(window) == "first"
-    let other = r#"{"items":[{"id":"second","created_at":"2026-01-01T00:00:02Z","account_user_id":"me"}]}"#
-    let _ = read_page(mut window, dot, sent, other)?
-    assert answer(window).is_empty()
-    let explicit = r#"{"items":[{"id":"reply","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","reply_to":{"message_id":"sent"},"content":{"text":"linked"}}]}"#
-    let _ = read_page(mut window, dot, sent, explicit)?
-    assert answer(window) == "linked"
+    provide { Crypto } {
+        let dot = test_dot()
+        let sent = Sent { id: "sent", created: std.time.parse_rfc3339("2026-01-01T00:00:01Z")?.ns }
+        let window = Window {}
+        let page = r#"{"next_cursor":"next","items":[
+            {"id":"stale","created_at":"2026-01-01T00:00:00Z","account_user_id":"bot","content":{"text":"stale"}},
+            {"id":"sent","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"echo"}},
+            {"id":"foreign","created_at":"2026-01-01T00:00:02Z","account_user_id":"other","content":{"text":"foreign"}},
+            {"id":"gone","created_at":"2026-01-01T00:00:02Z","deleted_at":"2026-01-01T00:00:03Z","account_user_id":"bot","content":{"text":"deleted"}},
+            {"id":"card","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"approval","elicitation":{}}},
+            {"id":"pick","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","message_metadata":{"option_picker":{"options":["one"]}},"content":{"text":"picker"}},
+            {"id":"blank","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":" "}},
+            {"id":"else","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","reply_to":{"message_id":"old"},"content":{"text":"unrelated"}},
+            {"id":"thread","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","reply_root_message_id":"old","content":{"text":"wrong thread"}}
+        ]}"#
+        assert read_page(mut window, dot, sent, page)? == "next"
+        assert answer(window)?.is_empty()
+        let later = r#"{"items":[
+            {"id":"later","created_at":"2026-01-01T00:00:04Z","account_user_id":"bot","content":{"text":"later"}},
+            {"id":"first","created_at":"2026-01-01T01:00:03.001+01:00","account_user_id":"bot","content":{"text":"first"}}
+        ]}"#
+        assert read_page(mut window, dot, sent, later)?.is_empty()
+        assert answer(window)? == "first\n\nlater"
+        let other = r#"{"items":[{"id":"second","created_at":"2026-01-01T00:00:02Z","account_user_id":"me"}]}"#
+        let _ = read_page(mut window, dot, sent, other)?
+        assert answer(window)?.is_empty()
+        let explicit = r#"{"items":[{"id":"reply","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","reply_to":{"message_id":"sent"},"content":{"text":"linked"}}]}"#
+        let _ = read_page(mut window, dot, sent, explicit)?
+        assert answer(window)? == "linked"
+    }
+}
+
+test "assemble a Dot reply across page overlaps, edits and a later user turn" {
+    provide { Crypto } {
+        let dot = test_dot()
+        let sent = Sent { id: "sent", created: std.time.parse_rfc3339("2026-01-01T00:00:01Z")?.ns }
+        let window = Window {}
+        let page = r#"{"items":[
+            {"id":"b","created_at":"2026-01-01T00:00:04Z","account_user_id":"bot","reply_to":{"message_id":"a"},"reply_root_message_id":"sent","content":{"text":"second"}},
+            {"id":"a","created_at":"2026-01-01T00:00:03Z","account_user_id":"bot","reply_to":{"message_id":"sent"},"content":{"text":"draft"}},
+            {"id":"c","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","content":{"text":"third"}}
+        ]}"#
+        let _ = read_page(mut window, dot, sent, page)?
+        let _ = read_page(mut window, dot, sent, page.replace("draft", "first"))?
+        assert answer(window)? == "first\n\nsecond\n\nthird"
+        let next = r#"{"items":[
+            {"id":"c","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","deleted_at":"2026-01-01T00:00:06Z"},
+            {"id":"new","created_at":"2026-01-01T00:00:07Z","account_user_id":"me"},
+            {"id":"d","created_at":"2026-01-01T00:00:08Z","account_user_id":"bot","content":{"text":"another turn"}},
+            {"id":"e","created_at":"2026-01-01T00:00:09Z","account_user_id":"bot","reply_root_message_id":"sent","content":{"text":"last"}}
+        ]}"#
+        let _ = read_page(mut window, dot, sent, next)?
+        assert answer(window)? == "first\n\nsecond\n\nlast"
+    }
+}
+
+test "a mixed burst keeps its opening text and replies rooted in earlier parts" {
+    provide { Crypto } {
+        let sent = Sent { id: "sent", created: std.time.parse_rfc3339("2026-01-01T00:00:01Z")?.ns }
+        let window = Window {}
+        let _ = read_page(mut window, test_dot(), sent, ANSWER_JSON)?
+        let parts = r#"{"items":[
+            {"id":"second","created_at":"2026-01-01T00:00:03Z","account_user_id":"bot","reply_to":{"message_id":"sent"},"content":{"text":"direct"}},
+            {"id":"third","created_at":"2026-01-01T00:00:04Z","account_user_id":"bot","reply_root_message_id":"answer","reply_to":{"message_id":"answer"},"content":{"text":"follow-up"}},
+            {"id":"wrong","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","reply_root_message_id":"other","reply_to":{"message_id":"sent"},"content":{"text":"unrelated"}}
+        ]}"#
+        let _ = read_page(mut window, test_dot(), sent, parts)?
+        assert answer(window)? == "hi\n\ndirect\n\nfollow-up"
+        let deletion = r#"{"items":[{"id":"answer","deleted_at":"2026-01-01T00:00:06Z"}]}"#
+        let _ = read_page(mut window, test_dot(), sent, deletion)?
+        assert answer(window)? == "direct"
+    }
+}
+
+priv fn test_dot() -> Dot {
+    Dot { room: "dm", own: "me", sender: "bot", profile: "" }
+}
+
+priv fn answer(window: Window) -> str needs { Crypto } fails { Error } {
+    let shown: Vec<Shown> = []
+    unseen_text(window, mut shown)?
 }

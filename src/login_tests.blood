@@ -111,8 +111,12 @@ test "cancel, pair, rotate, reconnect and reject a changed room without affectin
             let first = token_from(route(state, client, issue))?
             assert first.len() == 48
             assert route(state, client, model_request(first)).status == 200
+            Shared.with_mutex(state) { mut p =>
+                p.recent = .Some(Receipt { sent: Sent { id: "previous", created: 1 }, expires: std.u64.MAX })
+            }
             let next = token_from(route(state, client, issue))?
             assert next != first
+            assert (Shared.with_mutex(state) { mut p => p.recent.is_none() })
             assert route(state, client, model_request(first)).status == 401
             assert route(state, client, model_request(next)).status == 200
             let stored = load_config(dir.path())?.unwrap_or(Config {})

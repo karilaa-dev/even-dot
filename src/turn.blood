@@ -2,6 +2,26 @@ namespace even_dot
 
 priv const REPLY_TIMEOUT: u64 = 45 * SECOND
 priv const POLL_INTERVAL: u64 = 1_500_000_000
+priv const CHECK_WINDOW: u64 = 10 * 60 * SECOND
+
+priv struct Reply {
+    text: str
+    receipt: Receipt
+}
+
+priv fn checks_replies(text: str) -> bool {
+    std.text.trim_matches(text.trim(), ".?!").trim().eq_ignore_ascii_case("check dot replies")
+}
+
+priv fn check_replies(client: Shared<Mutex<Client>>, dot: Dot, move receipt: Receipt) -> Reply
+    needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
+    // A failed check is read-only. It must never put the room into recovery.
+    let text = read_reply(client, dot, mut receipt, std.sys.Clock.now() + 10 * SECOND) catch {
+        _ => fail .Provider
+    }
+    if text.is_empty() { text = "No new Dot replies yet." }
+    Reply { text: move text, receipt: move receipt }
+}
 
 priv shareable service Wake {
     fn notify()
@@ -29,8 +49,8 @@ priv struct Post {
     idempotency_token: str
 }
 
-priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadline: u64) -> str
-    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadline: u64) -> Reply
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
     let uuid = std.Uuid.v4() catch { _ => fail .Uncertain }
     let key = uuid.text()
     let body = std.json.encode(Post {
@@ -39,13 +59,19 @@ priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadli
     let path = "/messaging/rooms/${escape(dot.room)}/messages"
     let response = api(client, dot.profile, path, deadline, body)?
     let sent = acknowledgement(response, key, dot.own)?
+    let receipt = Receipt { sent: move sent }
     loop {
         // Always re-read from the acknowledgement, including after an edit
         // or a lost signal. The WebSocket only shortens the wait.
         Wake.drain()
-        let result = try read_reply(client, dot, sent, path, deadline)
+        let result = try read_reply(client, dot, mut receipt, deadline)
         match result {
-            .Ok(reply) => { if !reply.is_empty() { return reply.clone() } },
+            .Ok(reply) => {
+                if !reply.is_empty() {
+                    receipt.expires = std.sys.Clock.now() + CHECK_WINDOW
+                    return Reply { text: reply.clone(), receipt: move receipt }
+                }
+            },
             .Err(Error.Transport) => {}, // A transient read can safely be repeated.
             .Err(e) => fail e,
         }
@@ -53,8 +79,8 @@ priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadli
     }
 }
 
-priv fn ask(client: Shared<Mutex<Client>>, dot: Dot, dir: str, text: str) -> str
-    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Error } {
+priv fn ask(client: Shared<Mutex<Client>>, dot: Dot, dir: str, text: str) -> Reply
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } fails { Error } {
     let marker = std.path.join(dir, "pending")
     std.sys.Fs.create_dir_mode(marker, PRIVATE_DIR) catch {
         e => {

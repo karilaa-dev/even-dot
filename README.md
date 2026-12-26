@@ -93,15 +93,33 @@ unencrypted. To replace credentials, stop the container, repeat setup and start 
 
 ## Replies and recovery
 
-Only one question can be active (HTTP 409 if busy). The service sends once,
-then reads after the acknowledged message ID. A persistent signal stream wakes
-reads immediately, with a 1.5-second fallback while waiting. If the phone
-disconnects, the service still waits up to 45 seconds total for the reply.
+The bridge returns **as soon as it finds a verified text reply**. If several
+messages are already available, it joins them in chronological order with
+blank lines. Even's [Custom Agent API](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide)
+accepts one JSON response per question. The bridge can't append to it later.
 
-The service prefers an explicit reply to the sent message. Without a reply link,
-it uses the first newer text from the verified Dot before another user turn.
-Avoid simultaneous chats or scheduled messages in the same DM. Unlinked
-messages cannot always be distinguished. Handle cards and approvals in ChatGPT.
+Say **“Check Dot replies”** to see any new or edited messages for your last
+question. The bridge checks once without sending a message to Dot. You can
+repeat the check for 10 minutes after the first reply. A new question,
+restart, sign-in or token change clears the previous check. The bridge keeps
+only message IDs, timestamps and text hashes in memory for this feature.
+
+If ChatGPT sends phone notifications for your Dot, you can also
+[mirror them to G2](https://support.evenrealities.com/hc/en-us/articles/14274501482639-Notifications).
+In Even App, enable **Settings → Notifications → Glasses**, then select
+**ChatGPT** under **Sources → Mobile apps**. This can show other ChatGPT
+notifications and duplicate the first reply.
+
+Only one question or check can be active (HTTP 409 if busy). The bridge sends
+a question once, then reads after the acknowledged message ID. A persistent
+signal stream wakes reads immediately, with a 1.5-second fallback while
+waiting. If the phone disconnects, the bridge still waits up to 45 seconds
+total for the first reply.
+
+After another user message, the bridge only accepts replies explicitly
+linked to the original question. Avoid simultaneous chats or scheduled
+messages in the same DM. Unlinked messages cannot always be distinguished.
+Handle cards and approvals in ChatGPT.
 
 A timeout (504), uncertain delivery (502) or interrupted send leaves a
 `pending` marker. If requests keep returning 409, **check the conversation in
@@ -119,7 +137,8 @@ Both routes require `Authorization: Bearer <connection-token>`.
 - `GET /v1/models` lists `openclaw`.
 - `POST /v1/chat/completions` accepts model `openclaw`, optional
   `x-openclaw-agent-id: main` and up to 64 KiB of JSON. Only the latest
-  `user` text is forwarded. The non-streaming reply is in `choices[0].message.content`.
+  `user` text is forwarded, except for the local command `Check Dot replies`.
+  The non-streaming reply is in `choices[0].message.content`.
 
 ## Building and testing
 
