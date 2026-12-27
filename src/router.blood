@@ -75,14 +75,13 @@ priv fn secure_page(move response: http.Response) -> http.Response {
         .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 }
 
-priv fn reserve_turn(state: Shared<Mutex<Portal>>, hash: str, check: bool) -> (Dot, str, Option<Receipt>)
+priv fn reserve_turn(state: Shared<Mutex<Portal>>, hash: str) -> (Dot, str, Option<Receipt>)
     needs { std.sys.Clock } fails { Error } {
     Shared.with_mutex(state) { mut p =>
         if p.in_turn || p.stopping { fail Error.Pending }
         if hash != p.cfg.token_sha256 { fail Error.Invalid }
         let .Some(active) = p.active else { fail Error.Login }
         p.in_turn = true
-        if !check { p.recent = .None }
         if p.recent is .Some(receipt) {
             if std.sys.Clock.now() >= receipt.expires { p.recent = .None }
         }
@@ -90,21 +89,42 @@ priv fn reserve_turn(state: Shared<Mutex<Portal>>, hash: str, check: bool) -> (D
     }
 }
 
+priv fn turn_key(sent: Sent, turn: str) -> str needs { Crypto } {
+    if turn.is_empty() { std.enc.hex_str(digest(sent.id)) } else { turn.clone() }
+}
+
 priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, text: str, turn: str) -> str
     needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } fails { Error } {
     let check = checks_replies(text)
-    let (dot, dir, recent) = reserve_turn(state, hash, check)?
+    let (dot, dir, recent) = reserve_turn(state, hash)?
     defer { Shared.with_mutex(state) { mut p => p.in_turn = false } }
     let reply = if check {
         let .Some(previous) = recent else { return "No recent Dot question to check." }
         check_replies(client, dot, move previous)?
     } else {
-        ask(client, dot, dir, text)?
+        let accepted: Option<Sent> = .None
+        ask(client, dot, dir, text, mut accepted) catch {
+            e => {
+                // Keep a verified acknowledgement for late replies. A busy
+                // rejection never invalidates the previous question.
+                Shared.with_mutex(state) { mut p =>
+                    if p.cfg.token_sha256 == hash && !(e is .Pending) {
+                        p.recent = .None
+                        if accepted is .Some(sent) {
+                            p.recent = .Some(Receipt {
+                                sent: sent.clone(), turn: turn_key(sent, turn), expires: std.sys.Clock.now() + CHECK_WINDOW
+                            })
+                        }
+                    }
+                }
+                fail e
+            },
+        }
     }
     if !check {
         // A phone can recover a lost response by its own opaque identifier.
         // Never expose a ChatGPT message or room ID to the WebView.
-        reply.receipt.turn = if turn.is_empty() { std.enc.hex_str(digest(reply.receipt.sent.id)) } else { turn.clone() }
+        reply.receipt.turn = turn_key(reply.receipt.sent, turn)
     }
     Shared.with_mutex(state) { mut p =>
         if p.cfg.token_sha256 == hash { p.recent = .Some(reply.receipt.clone()) }
@@ -123,7 +143,7 @@ priv struct Snapshot {
 // messages from the Custom Agent's separate "Check Dot replies" cursor.
 priv fn snapshot(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, turn: str) -> http.Response
     needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } {
-    let (dot, _, recent) = reserve_turn(state, hash, true) catch { e => return reply_error(e) }
+    let (dot, _, recent) = reserve_turn(state, hash) catch { e => return reply_error(e) }
     defer { Shared.with_mutex(state) { mut p => p.in_turn = false } }
     let empty = http.Response.empty(204).with_header("Cache-Control", "no-store")
     let .Some(previous) = recent else { return move empty }
@@ -133,6 +153,7 @@ priv fn snapshot(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, ha
         return reply_error(.Provider)
     }
     if !(Shared.with_mutex(state) { mut p => p.cfg.token_sha256 == hash }) { return api_error(401, "unauthorized") }
+    if text.trim().is_empty() { return move empty }
     api_json(200, std.json.encode(Snapshot { turn: previous.turn, text: link_labels(text) }))
 }
 

@@ -46,9 +46,9 @@ priv fn api_error(status: u16, message: str) -> http.Response {
 
 priv fn reply_error(err: Error) -> http.Response {
     match err {
-        .Pending => api_error(409, "another request is active or unresolved"),
-        .Timeout => api_error(504, "Dot timed out; check ChatGPT before resuming"),
-        .Uncertain => api_error(502, "delivery or reply uncertain; check ChatGPT before resuming"),
+        .Pending => api_error(409, "another request is active or was sent less than a minute ago"),
+        .Timeout => api_error(504, "Dot timed out; check for a reply before repeating"),
+        .Uncertain => api_error(502, "delivery or reply uncertain; check ChatGPT before repeating"),
         _ => api_error(502, "Dot unavailable"),
     }
 }
@@ -82,7 +82,7 @@ priv fn protected_api(req: Request, hash: str, handle: () -> http.Response) -> h
         let method = if req.path == MODELS || req.path == REPLIES { "GET" } else { "POST" }
         http.Response.empty(204)
             .with_header("Access-Control-Allow-Methods", method)
-            .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Even-Dot-Turn")
+            .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Even-Dot-Turn, X-OpenClaw-Agent-Id")
             .with_header("Access-Control-Max-Age", "600")
     } else if !authorized(req, hash) {
         api_error(401, "unauthorized").with_header("WWW-Authenticate", "Bearer")
@@ -111,7 +111,20 @@ priv fn even_api(req: Request, voice: bool, send: str -> Result<str, Error>) -> 
     if text.trim().is_empty() { return api_error(400, "missing user text") }
     let reply = match send(text) {
         .Ok(value) => value,
-        .Err(err) => return reply_error(err),
+        .Err(err) => {
+            // The built-in Even AI agent only displays a successful chat
+            // completion. Give it an actionable bridge notice. Preserve HTTP
+            // errors for the G2 app and other programmatic clients.
+            if header(req, "x-openclaw-agent-id") != "main" || !header(req, "X-Even-Dot-Turn").is_empty() {
+                return reply_error(err)
+            }
+            match err {
+                .Pending => "Even Dot is busy. This request was not sent. Try again in a minute.",
+                .Timeout => "No reply yet. Say “Check Dot replies” or check ChatGPT before repeating your question.",
+                .Uncertain => "Even Dot could not confirm delivery or a reply. Check ChatGPT before repeating your question.",
+                _ => return reply_error(err),
+            }
+        },
     }
     if reply.trim().is_empty() { return api_error(502, "Dot unavailable") }
     let content = std.json.encode(link_labels(reply))

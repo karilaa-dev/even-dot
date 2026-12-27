@@ -1,6 +1,9 @@
 namespace even_dot
 
 priv const REPLY_TIMEOUT: u64 = 45 * SECOND
+// The live turn is serialized by Portal.in_turn. The on-disk guard is for
+// interrupted/ambiguous sends, including across a process restart.
+priv const SEND_GUARD: i64 = 60_000_000_000
 priv const POLL_INTERVAL: u64 = 1_500_000_000
 priv const CHECK_WINDOW: u64 = 10 * 60 * SECOND
 
@@ -49,7 +52,7 @@ priv struct Post {
     idempotency_token: str
 }
 
-priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadline: u64) -> Reply
+priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadline: u64, mut accepted: Option<Sent>) -> Reply
     needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
     let uuid = std.Uuid.v4() catch { _ => fail .Uncertain }
     let key = uuid.text()
@@ -59,6 +62,7 @@ priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadli
     let path = "/messaging/rooms/${escape(dot.room)}/messages"
     let response = api(client, dot.profile, path, deadline, body)?
     let sent = acknowledgement(response, key, dot.own)?
+    accepted = .Some(sent.clone())
     let receipt = Receipt { sent: move sent }
     loop {
         // Always re-read from the acknowledgement, including after an edit
@@ -79,20 +83,31 @@ priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadli
     }
 }
 
-priv fn ask(client: Shared<Mutex<Client>>, dot: Dot, dir: str, text: str) -> Reply
-    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } fails { Error } {
-    let marker = std.path.join(dir, "pending")
+// The process holds the exclusive DATA_DIR lock. Never remove arbitrary
+// entries, follow links or extend the guard on a rejected retry.
+priv fn claim_send(marker: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
     std.sys.Fs.create_dir_mode(marker, PRIVATE_DIR) catch {
         e => {
-            if e.kind is .Exists { fail .Pending }
-            fail .Storage
+            if !(e.kind is .Exists) { fail .Storage }
+            let info = std.sys.Fs.lstat(marker) catch { _ => fail .Storage }
+            if info.kind != .Dir || (info.mode.to_u32() & 0o777) != PRIVATE_DIR { fail .Storage }
+            // A large wall-clock correction must not turn a one-minute
+            // guard into an indefinite lock.
+            let now = std.sys.Clock.wall().ns
+            if info.modified.ns > now - SEND_GUARD && info.modified.ns < now + SEND_GUARD { fail .Pending }
+            std.os.rmdir(marker) catch { _ => fail .Storage }
+            std.sys.Fs.create_dir_mode(marker, PRIVATE_DIR) catch { _ => fail .Storage }
         }
     }
-    // There is deliberately no cleanup defer here. Once delivery is possible,
-    // only a verified reply or an explicit offline resume can unlock the room.
-    errdefer std.sys.Stdio.eprintln("Dot delivery or reply uncertain. Check ChatGPT before resuming.")
+}
+
+priv fn ask(client: Shared<Mutex<Client>>, dot: Dot, dir: str, text: str, mut accepted: Option<Sent>) -> Reply
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } fails { Error } {
+    let marker = std.path.join(dir, "pending")
+    claim_send(marker)?
+    errdefer std.sys.Stdio.eprintln("Dot delivery or reply uncertain. Check for a reply before repeating the question.")
     let deadline = std.sys.Clock.now() + REPLY_TIMEOUT
-    let result = try send_and_wait(client, dot, text, deadline)
+    let result = try send_and_wait(client, dot, text, deadline, mut accepted)
     let _ = remaining(deadline)?
     let .Ok(reply) = result else { fail .Uncertain }
     std.os.rmdir(marker) catch { _ => fail .Uncertain }

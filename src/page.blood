@@ -78,7 +78,7 @@ priv fn setup_page(p: Portal, key: str = "") -> str {
         out.push(action_form("start", "Sign in with ChatGPT", p.csrf))
         out.push("<aside>This personal bridge uses Codex device sign-in. The session can access more than your Dot. Only continue on a server you trust.</aside>")
     } else {
-        out.push("<p>For the Even Dot app, check that the server name matches, then paste your connection token into Even Dot on your phone.</p>")
+        out.push("<p>For the Even Dot app, enter the URL below and your connection token on your phone.</p>")
         out.push("<p>For Even AI’s built-in Custom agent, enter this URL and the same token in Settings → Agent configuration.</p>")
         out.push("<label for=\"endpoint\">Chat Completions URL</label>")
         out.push("<div class=\"row\"><input id=\"endpoint\" readonly value=\"https://${html.escape_attr(p.web.host)}$COMPLETIONS\"></div>")

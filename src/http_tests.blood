@@ -226,3 +226,43 @@ test "G2 snapshots recover lost replies, replace edits and never consume the age
         }
     }
 }
+
+test "built-in Even AI gets a readable timeout, recovers a late answer and can ask again" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture { page: "{}" })
+        defer Shared.release_mutex(move f)
+        let wall = std.sys.Clock.wall()
+        provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test, PollOnly } {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: wall.ns })
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let body = r#"{"model":"openclaw","messages":[{"role":"user","content":"hello"}]}"#
+            let fields = "Content-Type: application/json\r\nx-openclaw-agent-id: main\r\n"
+            let wire = "POST $COMPLETIONS HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\n${fields}Content-Length: ${body.len()}\r\n\r\n$body"
+            let timeout = round_trip(state, client, wire)?
+            assert timeout.starts_with("HTTP/1.1 200 ") && timeout.contains("Check Dot replies")
+            let retry = round_trip(state, client, wire)?
+            assert retry.starts_with("HTTP/1.1 200 ") && retry.contains("This request was not sent")
+            assert round_trip(state, client, chat_request("hello"))?.starts_with("HTTP/1.1 409 ")
+            let get = "GET $REPLIES HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\n\r\n"
+            assert round_trip(state, client, get)?.starts_with("HTTP/1.1 204 ")
+            Shared.with_mutex(f) { mut fixture => fixture.page = ANSWER_JSON }
+            assert round_trip(state, client, get)?.ends_with("\"text\":\"hi\"}")
+            let check = chat_request("Check Dot replies").replace("Content-Length", "${fields}Content-Length")
+            assert round_trip(state, client, check)?.contains("\"content\":\"hi\"")
+            std.sys.Clock.Test.advance(std.time.Duration { ns: SEND_GUARD })
+            assert (Shared.with_mutex(f) { mut fixture => fixture.sends }) == 1
+            assert round_trip(state, client, wire)?.contains("\"content\":\"hi\"")
+            assert (Shared.with_mutex(f) { mut fixture => fixture.sends }) == 2
+            assert !std.sys.Fs.exists(temp.join("pending")?)?
+        }
+    }
+}

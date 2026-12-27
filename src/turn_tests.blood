@@ -11,9 +11,10 @@ test "fallback poll completes one turn and clears its reservation" {
         let client = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
         defer Shared.release_mutex(move client)
         provide { FakeRemote(state), FakeDevice(state), std.sys.Clock.Test, PollOnly } {
+            let accepted: Option<Sent> = .None
             let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
             let start = std.sys.Clock.now()
-            assert ask(client, dot, dir, "hello")?.text == "hi"
+            assert ask(client, dot, dir, "hello", mut accepted)?.text == "hi"
             assert std.sys.Clock.now() - start == POLL_INTERVAL
         }
         assert !std.sys.Fs.exists(temp.join("pending")?)?
@@ -22,7 +23,7 @@ test "fallback poll completes one turn and clears its reservation" {
     }
 }
 
-test "unknown sends, mismatched acknowledgements and timeouts block retries across restarts" {
+test "unknown sends, mismatched acknowledgements and timeouts block immediate retries across restarts" {
     provide { std.sys.Host, Crypto, std.os.Libc } {
         for scenario in 0..3 {
             let temp = std.r#test.TempDir.new()?
@@ -33,10 +34,13 @@ test "unknown sends, mismatched acknowledgements and timeouts block retries acro
             defer Shared.release_mutex(move state)
             let client = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
             defer Shared.release_mutex(move client)
+            let wall = std.sys.Clock.wall()
             provide { FakeRemote(state), FakeDevice(state), std.sys.Clock.Test, PollOnly } {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: wall.ns })
+                let accepted: Option<Sent> = .None
                 let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
                 let start = std.sys.Clock.now()
-                let result = try ask(client, dot, dir, "hello")
+                let result = try ask(client, dot, dir, "hello", mut accepted)
                 if scenario == 2 {
                     assert result is .Err(Error.Timeout)
                     assert std.sys.Clock.now() - start == REPLY_TIMEOUT
@@ -46,12 +50,24 @@ test "unknown sends, mismatched acknowledgements and timeouts block retries acro
                 let restarted = Shared.new_mutex(new_client(dir, cfg, cfg.access_token)?)
                 defer Shared.release_mutex(move restarted)
                 let next = connect(restarted, std.sys.Clock.now() + 10 * SECOND)?
-                assert (try ask(restarted, next, dir, "hello")) is .Err(Error.Pending)
+                let path = temp.join("pending")?
+                let modified = std.sys.Fs.lstat(path)?.modified.ns
+                std.sys.Clock.Test.advance(std.time.Duration { ns: modified + SEND_GUARD - 1 - std.sys.Clock.wall().ns })
+                assert (try ask(restarted, next, dir, "hello", mut accepted)) is .Err(Error.Pending)
+                assert std.sys.Fs.lstat(path)?.modified.ns == modified
+                let f = Shared.with_mutex(state) { mut value => value.clone() }
+                assert f.sends == 1
+                if scenario == 2 { assert f.reads == 30 } else { assert f.reads == 0 }
+                Shared.with_mutex(state) { mut value =>
+                    value.lose_send = false
+                    value.bad_ack = false
+                    value.page = ANSWER_JSON
+                }
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+                assert ask(restarted, next, dir, "hello", mut accepted)?.text == "hi"
+                assert (Shared.with_mutex(state) { mut value => value.sends }) == 2
+                assert !std.sys.Fs.exists(path)?
             }
-            let f = Shared.with_mutex(state) { mut value => value.clone() }
-            assert f.sends == 1
-            if scenario == 2 { assert f.reads == 30 } else { assert f.reads == 0 }
-            assert private_dir(temp.join("pending")?)
         }
     }
 }
@@ -67,9 +83,10 @@ test "only an explicit 401 retries a send and the retry keeps both identifiers" 
             let client = Shared.new_mutex(new_client(temp.path(), cfg, cfg.access_token)?)
             defer Shared.release_mutex(move client)
             provide { FakeRemote(state), FakeDevice(state) } {
+                let accepted: Option<Sent> = .None
                 let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
                 Shared.with_mutex(state) { mut f => f.status_once = status }
-                let result = try ask(client, dot, temp.path(), "hello")
+                let result = try ask(client, dot, temp.path(), "hello", mut accepted)
                 let calls = Shared.with_mutex(state) { mut f => f.calls.clone() }
                 let first = calls[3]
                 assert first.url == "$API/messaging/rooms/dm/messages" && !first.body.is_empty()
@@ -100,8 +117,9 @@ test "a closed signal channel interrupts the wait without repeating a read or cl
         let client = Shared.new_mutex(new_client(temp.path(), cfg, cfg.access_token)?)
         defer Shared.release_mutex(move client)
         provide { FakeRemote(f), FakeDevice(f) } {
+            let accepted: Option<Sent> = .None
             let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
-            assert (try ask(client, dot, temp.path(), "hello")) is .Err(Error.Uncertain)
+            assert (try ask(client, dot, temp.path(), "hello", mut accepted)) is .Err(Error.Uncertain)
             assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 1)
             assert private_dir(temp.join("pending")?)
         }
@@ -131,13 +149,31 @@ test "send once and return all replies already available without a second poll" 
         let client = Shared.new_mutex(new_client(temp.path(), cfg, cfg.access_token)?)
         defer Shared.release_mutex(move client)
         provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test, PollOnly } {
+            let accepted: Option<Sent> = .None
             let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
             let start = std.sys.Clock.now()
-            let reply = ask(client, dot, temp.path(), "hello")?
+            let reply = ask(client, dot, temp.path(), "hello", mut accepted)?
             assert reply.text == "one\n\ntwo"
             assert std.sys.Clock.now() == start
             assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 1)
             assert !std.sys.Fs.exists(temp.join("pending")?)?
+        }
+    }
+}
+
+test "expired recovery only replaces an empty private directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("pending")?
+        let child = std.path.join(path, "unrelated")
+        std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)?
+        std.sys.Fs.create_dir_mode(child, PRIVATE_DIR)?
+        let wall = std.sys.Clock.wall()
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: wall.ns + 2 * SEND_GUARD })
+            assert (try claim_send(path)) is .Err(Error.Storage)
+            assert private_dir(child)
         }
     }
 }

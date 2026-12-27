@@ -17,7 +17,8 @@ to ten minutes. Double-tap to discard a draft or go back.
 
 Use a bridge built from this revision. The Docker image includes a local
 speech recognizer. The phone needs private HTTPS access to the bridge
-and the same connection token used by Custom Agent. See the
+and the same connection token used by Custom Agent. The phone starts with
+a blank server field. Enter your own HTTPS address and token. See the
 [build, installation and controls guide](glasses/README.md).
 
 ## Private web login
@@ -37,8 +38,8 @@ Dot endpoints. Only use a server you trust with broader account access.
 3. Return to the tab. Once the server verifies your Dot, select **Create
    connection token**. Select and copy it immediately. The page shows it once.
    Replacing it invalidates the old token.
-4. For **Even Dot**, open the app on the phone, verify the server name and
-   paste the token. For **Even AI → Settings → Agent configuration → Custom
+4. For **Even Dot**, open the app on the phone and enter the URL shown on
+   the page and your token. For **Even AI → Settings → Agent configuration → Custom
    agent**, use a unique name, the full URL shown on the page and the same
    connection token. Either pairing check reads the model list without
    sending a message.
@@ -116,7 +117,8 @@ accepts one JSON response per question. The bridge can't append to it later.
 
 Say **“Check Dot replies”** to see any new or edited messages for your last
 question. The bridge checks once without sending a message to Dot. You can
-repeat the check for 10 minutes after the first reply. A new question,
+repeat the check for 10 minutes after the first reply or an acknowledged
+send that timed out. A new question,
 restart, sign-in or token change clears the previous check. The bridge keeps
 only message IDs, timestamps, an opaque turn ID and text hashes in memory
 for this feature. The G2 app reads a fresh copy of the current answer.
@@ -128,7 +130,7 @@ In Even App, enable **Settings → Notifications → Glasses**, then select
 **ChatGPT** under **Sources → Mobile apps**. This can show other ChatGPT
 notifications and duplicate the first reply.
 
-Only one question or check can be active (HTTP 409 if busy). The bridge sends
+Only one question or check can be active. The bridge sends
 a question once, then reads after the acknowledged message ID. A persistent
 signal stream wakes reads immediately, with a 1.5-second fallback while
 waiting. If the phone disconnects, the bridge still waits up to 45 seconds
@@ -139,14 +141,18 @@ linked to the original question. Avoid simultaneous chats or scheduled
 messages in the same DM. Unlinked messages cannot always be distinguished.
 Handle cards and approvals in ChatGPT.
 
-A timeout (504), uncertain delivery (502) or interrupted send leaves a
-`pending` marker. If requests keep returning 409, **check the conversation in
-ChatGPT and wait for the turn to finish**. Stop the container, clear the marker
-with the command below, then start it again. This does not resend anything.
+If delivery is uncertain, **check for a late reply before repeating the
+question**. The bridge never automatically replays it. A timeout, lost
+acknowledgement or interrupted process leaves an empty `pending` directory.
+It protects against rapid retries for one minute from the start of the send,
+including across restarts. The next question after that window automatically
+reclaims the directory. An active turn stays exclusive until it finishes.
 
-```sh
-docker run --rm --network none -v /mnt/user/appdata/even-dot:/data ghcr.io/karilaa-dev/even-dot:latest resume
-```
+Built-in Even AI requests with `x-openclaw-agent-id: main` get a readable
+status message when busy, timed out or uncertain. Other API clients and
+requests with a turn ID receive HTTP 409, 504 or 502 respectively.
+If a send was acknowledged, you can use **Check Dot replies** during the
+wait. Without an acknowledgement, check the conversation in ChatGPT.
 
 ## Even API
 
@@ -165,8 +171,8 @@ are unauthenticated. Setup and login do not opt into CORS.
   It returns `{"text":"…"}` without asking Dot. A busy decoder returns 409,
   an empty transcript 422 and disabled voice input 503.
 - `GET /v1/replies` returns `{"turn":"…","text":"…"}` for the last
-  question with a verified reply, including any edits and follow-ups.
-  It returns 204 when the receipt is missing, expired or for another turn.
+  acknowledged question, including any edits and follow-ups. It returns
+  204 while awaiting text or for missing, expired or mismatched receipts.
   The app sets `X-Even-Dot-Turn` to a fresh 64-digit hex ID on each chat
   POST and supplies it on subsequent GETs. This correlates responses.
   Never retry an uncertain POST, even with the same ID.
