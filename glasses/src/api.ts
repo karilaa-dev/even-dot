@@ -52,7 +52,8 @@ export function createBridge(origin: string, token: string): Bridge {
       if (!response.ok) {
         const messages: Record<number, string> = {
           401: "Check the connection token in Even App.",
-          409: "Dot is busy. Check the last reply or open ChatGPT.",
+          409: path === "audio/transcriptions" ? "Voice input is busy. Try again shortly." :
+            "Dot is busy. Check for a reply or try again in a minute.",
           413: "That was too long. Try a shorter question.",
           422: "No speech detected. Try speaking again.",
           503: "Voice input is off. Type a question in Even App.",
@@ -63,7 +64,7 @@ export function createBridge(origin: string, token: string): Bridge {
       return { data, headers: response.headers };
     } catch (error) {
       if (error instanceof BridgeError) throw error;
-      throw new BridgeError(0, "Cannot reach the bridge. Check Tailscale and the server version.");
+      throw new BridgeError(0, "Cannot reach the bridge. Check the server address and network.");
     } finally {
       clearTimeout(timer);
       cancel?.removeEventListener("abort", abort);

@@ -5,7 +5,7 @@ import {
   Text_ItemEvent, type CreateStartUpPageContainer, type EvenAppBridge, type EvenHubEvent,
 } from "@evenrealities/even_hub_sdk";
 import { measureTextWrap } from "@evenrealities/pretext";
-import { display, gesture, pages } from "../src/display.ts";
+import { display, gesture, pages, type Frame } from "../src/display.ts";
 
 test("only genuine system events can default to a tap", () => {
   assert.equal(gesture({ sysEvent: new Sys_ItemEvent() }), "tap");
@@ -44,7 +44,7 @@ test("long replies fit seven measured lines and keep Unicode graphemes intact", 
   assert.deepEqual(pages("  "), ["No text in this reply."]);
 });
 
-test("the G2 uses three text regions, one input target and incremental updates with rebuild recovery", async () => {
+test("prompts have one input target and use incremental updates with rebuild recovery", async () => {
   const updates: string[] = [];
   const builds: string[] = [];
   let initial: CreateStartUpPageContainer | undefined;
@@ -54,17 +54,18 @@ test("the G2 uses three text regions, one input target and incremental updates w
       return StartUpPageCreateResult.success;
     },
     async textContainerUpgrade(row) {
-      updates.push(row.content ?? "");
-      return row.content !== "rebuild";
+      const content = row.content?.trim() ?? "";
+      updates.push(content);
+      return content !== "rebuild";
     },
     async rebuildPageContainer(page) {
-      builds.push(page.textObject?.[1].content ?? "");
+      builds.push(page.textObject?.[1].content?.trim() ?? "");
       return true;
     },
     async shutDownPageContainer(mode) { assert.equal(mode, 1); return true; },
   };
   const glasses = display(bridge as EvenAppBridge);
-  const frame = { title: "Dot", body: "Ready", hint: "Tap" };
+  const frame = { status: "Ready", body: "Tap or hold to talk", hint: "Swipe down for the latest reply" };
   assert.ok(await glasses.show(frame));
   assert.deepEqual(initial?.textObject?.map(c => [c.containerName, c.isEventCapture]), [
     ["title", 0], ["body", 1], ["hint", 0],
@@ -72,14 +73,75 @@ test("the G2 uses three text regions, one input target and incremental updates w
   assert.equal(initial?.containerTotalNum, 3);
   assert.equal(initial?.imageObject?.length ?? 0, 0);
   assert.equal(initial?.listObject?.length ?? 0, 0);
+  assert.match(initial!.textObject![0].content!, /^Even Dot +Ready$/);
+  assert.match(initial!.textObject![1].content!, /^ +Tap or hold to talk$/);
   const superseded = glasses.show({ ...frame, body: "old" });
   assert.ok(await glasses.show({ ...frame, body: "next" }));
   assert.equal(await superseded, false);
   assert.ok(await glasses.show({ ...frame, body: "rebuild" }));
   assert.ok(await glasses.show(frame, true));
   assert.deepEqual(updates, ["next", "rebuild"]);
-  assert.deepEqual(builds, ["rebuild", "Ready"]);
+  assert.deepEqual(builds, ["rebuild", frame.body]);
   assert.ok(await glasses.exit());
+});
+
+test("only messages have dividers and a speaker, with room for seven lines between the rules", async () => {
+  const builds: NonNullable<CreateStartUpPageContainer["textObject"]>[] = [];
+  const updates: string[] = [];
+  const bridge: Partial<EvenAppBridge> = {
+    async createStartUpPageContainer(page) {
+      builds.push(page.textObject!);
+      return StartUpPageCreateResult.success;
+    },
+    async rebuildPageContainer(page) {
+      builds.push(page.textObject!);
+      return true;
+    },
+    async textContainerUpgrade(row) {
+      updates.push(row.containerName!);
+      return true;
+    },
+  };
+  const glasses = display(bridge as EvenAppBridge);
+  const prompt = { body: "Listening…", status: "1 / 30 s", hint: "Tap to review" };
+  await glasses.show(prompt);
+  await glasses.show({ ...prompt, status: "2 / 30 s" });
+  assert.deepEqual(updates.splice(0), ["title"]);
+
+  const question: Frame = { speaker: "YOU", body: "Send this?", status: "Review", hint: "Tap to send" };
+  await glasses.show(question);
+  assert.match(builds[1][0].content!, /^YOU +Review$/);
+  await glasses.show({ ...question, status: "5 s", hint: "Waiting for Dot…" });
+  assert.deepEqual(updates.splice(0), ["title", "hint"]);
+  const answer: Frame = {
+    speaker: "DOT", status: "2 / 3   ·   Updated",
+    body: "One\nTwo\nThree\nFour\nFive\nSix\nSeven", hint: "Swipe for more",
+  };
+  await glasses.show(answer);
+  assert.deepEqual(updates, ["title", "body", "hint"]);
+  assert.equal(builds.length, 2);
+  await glasses.show(answer, true);
+  const rows = builds[2];
+  const [title, body, hint, top, bottom] = rows;
+  assert.match(title.content!, /^DOT +2 \/ 3 +· +Updated$/);
+  assert.equal(body.content, answer.body);
+  assert.equal(body.textColor, 4);
+  assert.ok(title.textColor! < body.textColor && hint.textColor! < body.textColor);
+  assert.equal(top.borderWidth, 1);
+  assert.equal(bottom.borderWidth, 1);
+  assert.deepEqual(rows.filter(row => row.isEventCapture).map(row => row.containerName), ["body"]);
+  for (const row of [title, body, hint]) {
+    assert.ok(measureTextWrap(row.content!, row.width!).height <= row.height!);
+  }
+  let edge = 0;
+  for (const row of [title, top, body, bottom, hint]) {
+    assert.ok(row.yPosition! >= edge);
+    assert.ok(row.xPosition! + row.width! <= 576);
+    edge = row.yPosition! + row.height!;
+  }
+  assert.ok(edge <= 288);
+  await glasses.show(prompt);
+  assert.equal(builds[3].length, 3);
 });
 
 test("the mic uses G2 only and checks for continuing audio after an ambiguous stop", async t => {

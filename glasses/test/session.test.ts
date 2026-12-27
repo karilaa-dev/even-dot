@@ -37,29 +37,39 @@ function setup(t: TestContext, voice = true) {
 
 test("hold, release, read the transcript and tap once to send, even on repeated input", async t => {
   const { session, mics, sends, clips, checks, frame } = setup(t);
+  assert.deepEqual(frame(), { status: "Ready", body: "Tap or hold to talk", hint: "Swipe down for the latest reply" });
   session.handle("hold");
   const bytes = speech();
   session.audio(bytes);
   bytes.fill(0);
   await settle();
-  assert.match(frame().title, /Listening/);
+  assert.deepEqual(frame(), { status: "0 / 30 s", body: "Listening…", hint: "Release to review" });
   session.handle("release");
+  assert.deepEqual(frame(), { body: "Transcribing…" });
   session.handle("tap");
   await settle();
   assert.deepEqual(mics, [true, false]);
   assert.deepEqual(clips, [speech()]);
-  assert.match(frame().title, /Review/);
+  assert.equal(frame().speaker, "YOU");
+  assert.equal(frame().status, "Review");
+  assert.equal(frame().hint, "Tap to send   ·   Double-tap to discard");
   assert.equal(frame().body, "Is the trail open?");
   assert.equal(sends.length, 0);
   session.handle("tap");
   session.handle("tap");
+  assert.equal(frame().speaker, "YOU");
+  assert.equal(frame().hint, "Waiting for Dot…");
   await settle();
   assert.equal(sends.length, 1);
   assert.equal(sends[0].text, "Is the trail open?");
   assert.equal(frame().body, "First answer.");
+  assert.equal(frame().speaker, "DOT");
+  assert.equal(frame().hint, "Tap to reply");
   t.mock.timers.tick(2_000);
   await settle();
   assert.equal(frame().body, "Updated answer.");
+  assert.equal(frame().speaker, "DOT");
+  assert.equal(frame().status, "Updated");
   assert.deepEqual(checks, [sends[0].turn]);
   session.handle("tap");
   await settle();
@@ -80,7 +90,7 @@ test("tap recording ignores release, bounds the audio and returns to home on dis
   assert.equal(clips[0].length, seconds * 32_000);
   assert.deepEqual(mics, [true, false]);
   session.handle("back");
-  assert.match(frame().title, /Ready/);
+  assert.equal(frame().status, "Ready");
   assert.equal(sends.length, 0);
   session.handle("back");
   assert.equal(exits(), 1);
@@ -113,7 +123,7 @@ test("pausing while permission is pending closes late audio and ignores events u
   await settle();
   assert.deepEqual(mics, [true, false]);
   session.handle("resume");
-  assert.match(frame().title, /Ready/);
+  assert.equal(frame().status, "Ready");
   assert.equal(clips.length, 0);
 });
 
@@ -160,7 +170,7 @@ test("cancelling transcription aborts the upload and ignores a late transcript",
   assert.equal(signal?.aborted, true);
   result.resolve("This was cancelled.");
   await settle();
-  assert.match(frame().title, /Ready/);
+  assert.equal(frame().status, "Ready");
   assert.equal(sends.length, 0);
 });
 
@@ -214,7 +224,7 @@ test("late edits keep the reader on its page, stop while paused and expire after
   const second = frame().body;
   t.mock.timers.tick(2_000);
   await settle();
-  assert.match(frame().title, /2 \/ .*Updated/);
+  assert.match(frame().status!, /2 \/ .*Updated/);
   assert.equal(frame().body, second);
   session.handle("pause");
   t.mock.timers.tick(30_000);
@@ -227,7 +237,8 @@ test("late edits keep the reader on its page, stop while paused and expire after
   await settle();
   assert.equal(checks.length, 2);
   session.handle("up");
-  assert.match(frame().title, /1 \//);
+  assert.match(frame().status!, /1 \//);
+  assert.equal(frame().hint, "Swipe for more");
 });
 
 test("a lost POST can only check its own turn, without retrying the send", async t => {
@@ -238,6 +249,7 @@ test("a lost POST can only check its own turn, without retrying the send", async
   session.handle("tap");
   await settle();
   assert.match(frame().body, /uncertain/);
+  assert.equal(frame().speaker, undefined);
   session.handle("tap");
   await settle();
   assert.equal(sends.length, 1);

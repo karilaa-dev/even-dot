@@ -21,45 +21,48 @@ type Screen =
 
 const interval = [2, 4, 8, 15, 30, 60];
 const elapsed = (start: number) => Math.max(0, Math.floor((Date.now() - start) / 1000));
-const count = (s: Paged) => s.pages.length > 1 ? "   ·   " + (s.page + 1) + " / " + s.pages.length : "";
+const pageStatus = (s: Paged, note: string) => [
+  s.pages.length > 1 ? (s.page + 1) + " / " + s.pages.length : "", note,
+].filter(Boolean).join("   ·   ");
 const message = (error: unknown) => error instanceof BridgeError ? error.message : "Check Even App and try again.";
 
 function frame(s: Screen, voice: boolean): Frame {
   switch (s.kind) {
     case "home": return {
-      title: "Dot   ·   Ready",
-      body: voice ? "Tap to talk. Tap again to finish.\nOr hold to talk and release to review.\n\nSwipe down for the latest reply."
-        : "Type a question in Even App.\n\nSwipe down for the latest reply.",
-      hint: "Double-tap to exit",
+      status: "Ready",
+      body: voice ? "Tap or hold to talk" : "Type a question in Even App",
+      hint: "Swipe down for the latest reply",
     };
-    case "record": return {
-      title: s.start ? "Dot   ·   Listening   ·   " + elapsed(s.start) + " / " + seconds + " s" : "Dot   ·   Opening mic",
-      body: s.start ? (s.clip.held ? "Release to review your question." : "Tap to finish and review your question.")
-        : "Allow microphone access in Even App if asked.",
-      hint: "Double-tap to cancel",
+    case "record": return s.start ? {
+      status: elapsed(s.start) + " / " + seconds + " s",
+      body: "Listening…",
+      hint: s.clip.held ? "Release to review" : "Tap to review",
+    } : {
+      body: "Opening microphone…",
+      hint: "Allow mic access in Even App if asked",
     };
-    case "transcribe": return {
-      title: "Dot   ·   Transcribing", body: "Turning speech into text…", hint: "Double-tap to cancel",
-    };
+    case "transcribe": return { body: "Transcribing…" };
     case "review": return {
-      title: "Review question" + count(s), body: s.pages[s.page],
-      hint: s.pages.length > 1 ? "Swipe to read   ·   Tap to send   ·   Double-tap to discard"
-        : "Tap to send   ·   Double-tap to discard",
+      speaker: "YOU", status: pageStatus(s, "Review"), body: s.pages[s.page],
+      hint: "Tap to send   ·   Double-tap to discard",
     };
-    case "send": return {
-      title: "Dot   ·   Waiting for reply   ·   " + elapsed(s.start) + " s",
-      body: s.text, hint: "Double-tap to exit   ·   The request will continue",
-    };
-    case "lookup": return { title: "Dot", body: "Checking for replies…", hint: "Double-tap to go back" };
+    case "send": {
+      const duration = elapsed(s.start);
+      return {
+        speaker: "YOU", status: duration ? duration + " s" : "",
+        body: s.text, hint: "Waiting for Dot…",
+      };
+    }
+    case "lookup": return { body: "Checking for replies…" };
     case "notice": return {
-      title: "Dot", body: s.message, hint: s.recover ? "Tap to check   ·   Double-tap to go back" : "Tap to go back",
+      body: s.message, hint: s.recover ? "Tap to check for a reply" : "Tap to go back",
     };
     case "read": {
       const more = s.page + 1 < s.pages.length;
       return {
-        title: "Dot" + count(s) + (s.note ? "   ·   " + s.note : ""),
+        speaker: "DOT", status: pageStatus(s, s.note),
         body: s.pages[s.page],
-        hint: (more ? "Swipe for more" : "Swipe down to check") + (voice ? "   ·   Tap to reply" : "   ·   Double-tap for home"),
+        hint: more ? "Swipe for more" : voice ? "Tap to reply" : "Swipe down to check",
       };
     }
   }
@@ -237,7 +240,7 @@ export class Session {
     } catch (error) {
       if (this.closed) return;
       if (error instanceof BridgeError && error.status >= 400 && error.status < 500) this.notice(error.message);
-      else this.notice("Delivery uncertain. Check for a reply or look in ChatGPT before asking again.", turn);
+      else this.notice("Delivery uncertain.\nCheck ChatGPT before asking again.", turn);
     }
   }
 

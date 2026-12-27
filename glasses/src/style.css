@@ -40,6 +40,7 @@ input, textarea { margin-block: .375rem 1rem; }
 button, summary { cursor: pointer; }
 button { background: var(--accent); color: var(--on-accent); border: 0; font-weight: 600; }
 button:disabled { opacity: .6; }
+#reuse { margin-bottom: 1rem; }
 #forget { margin-block-start: 2rem; background: transparent; color: var(--muted); text-decoration: underline; }
 summary { padding-block: .875rem; }
 details { border-block: 1px solid var(--line); }

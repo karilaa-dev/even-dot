@@ -1,7 +1,7 @@
 {
   "name": "even-dot-glasses",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.2",
   "license": "AGPL-3.0-only",
   "type": "module",
   "engines": { "node": ">=22.18.0" },
@@ -10,7 +10,7 @@
     "check": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "build": "npm run check && vite build",
-    "pack": "npm run build && node pack.mjs",
+    "pack": "npm run check && node pack.mjs",
     "sim": "evenhub-simulator http://127.0.0.1:5173",
     "qr": "evenhub qr"
   },

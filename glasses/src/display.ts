@@ -3,12 +3,14 @@ import {
   StartUpPageCreateResult, TextContainerProperty, TextContainerUpgrade,
   type EvenAppBridge, type EvenHubEvent,
 } from "@evenrealities/even_hub_sdk";
-import { measureTextWrap, pxTruncate } from "@evenrealities/pretext";
+import { getTextWidth, measureTextWrap, pxTruncate } from "@evenrealities/pretext";
 
 export interface Frame {
-  title: string;
+  // Only conversation text gets a speaker and dividers.
+  speaker?: "YOU" | "DOT";
+  status?: string;
   body: string;
-  hint: string;
+  hint?: string;
 }
 
 export type Gesture = "tap" | "back" | "up" | "down" | "hold" | "release" | "resume" | "pause" | "exit";
@@ -74,17 +76,42 @@ export function pages(text: string): string[] {
   return result.length ? result : ["No text in this reply."];
 }
 
+// G2 text is left-aligned. Use the firmware's glyph widths to align only
+// the controls, keeping the message and its measured pagination untouched.
+const lineWidth = 544;
+const spaceWidth = getTextWidth(" ");
+const spaces = (pixels: number) => " ".repeat(Math.max(0, Math.floor(pixels / spaceWidth)));
+const center = (text: string) => spaces((lineWidth - getTextWidth(text)) / 2) + text;
+
+function heading({ speaker, status }: Frame) {
+  const label = speaker ?? "Even Dot";
+  if (!status) return label;
+  const room = lineWidth - getTextWidth(label);
+  const detail = pxTruncate(status, room - 20);
+  return label + spaces(room - getTextWidth(detail)) + detail;
+}
+
 function layout(frame: Frame) {
-  const row = (id: number, name: keyof Frame, y: number, height: number, brightness: number) =>
+  const row = (id: number, name: string, y: number, height: number, content: string, brightness: number) =>
     new TextContainerProperty({
       containerID: id, containerName: name, xPosition: 12, yPosition: y, width: 552, height,
-      isEventCapture: name === "body" ? 1 : 0, paddingLength: 0, borderWidth: 0, textColor: brightness,
-      content: name === "body" ? frame.body : pxTruncate(frame[name], 544),
+      isEventCapture: name === "body" ? 1 : 0, paddingLength: 0, borderWidth: 0, textColor: brightness, content,
     });
-  return {
-    containerTotalNum: 3,
-    textObject: [row(1, "title", 5, 32, 3), row(2, "body", 44, 198, 4), row(3, "hint", 250, 32, 3)],
-  };
+  const textObject = [
+    row(1, "title", 4, 32, heading(frame), 2),
+    frame.speaker
+      ? row(2, "body", 48, 193, frame.body, 4)
+      : row(2, "body", 122, 116, frame.body.split("\n").map(center).join("\n"), 3),
+    row(3, "hint", 252, 32, frame.hint ? center(pxTruncate(frame.hint, lineWidth)) : " ", 1),
+  ];
+  if (frame.speaker) {
+    // Two quiet rules made from native text borders. No image transfers.
+    const rule = (id: number, y: number) => new TextContainerProperty({
+      ...row(id, "rule" + id, y, 2, " ", 0), borderWidth: 1, borderColor: 1,
+    });
+    textObject.push(rule(4, 38), rule(5, 246));
+  }
+  return { containerTotalNum: textObject.length, textObject };
 }
 
 export interface Glasses {
@@ -106,7 +133,9 @@ export function display(bridge: EvenAppBridge): Glasses {
       if (status !== StartUpPageCreateResult.success) return false;
       started = true;
     } else {
-      let rebuild = force || !drawn;
+      // Switching between a centered prompt and a message changes the
+      // geometry. Timers, page turns and reply edits stay incremental.
+      let rebuild = force || next.containerTotalNum !== drawn?.containerTotalNum;
       for (const [i, row] of next.textObject.entries()) {
         if (rebuild) break;
         if (row.content === drawn?.textObject[i].content) continue;

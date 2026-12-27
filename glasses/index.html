@@ -11,11 +11,15 @@
   <body>
     <main>
       <h1>Even Dot</h1>
-      <p id="host"></p>
+      <p id="host" hidden></p>
       <p role="status" id="status">Open in Even App with your G2 connected.</p>
       <form id="pair" method="post" aria-label="Pair glasses" hidden>
+        <label for="server">Server address</label>
+        <input type="text" id="server" inputmode="url" required autocapitalize="none" autocorrect="off"
+               autocomplete="off" spellcheck="false" enterkeyhint="next" placeholder="https://">
+        <button type="button" id="reuse" hidden>Use saved token for this server</button>
         <label for="token">Connection token</label>
-        <p id="help">Use the token from your even-dot setup page. Pairing saves it on this phone.</p>
+        <p id="help">Use the token from this server’s setup page. Pairing saves both on this phone.</p>
         <input type="password" id="token" name="token" required autocapitalize="none" autocorrect="off"
                autocomplete="off" spellcheck="false" enterkeyhint="done" aria-describedby="help" aria-invalid="false">
         <button type="submit">Pair glasses</button>
