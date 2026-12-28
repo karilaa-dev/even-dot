@@ -30,8 +30,7 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
   let disposed = false
   let mainVisible = false
 
-  const beside = () => session.visibility === "background" || blocked
-  const handlesInput = () => !!(view || overlay) && !exiting && !beside() && !session.paused
+  const handlesInput = () => !!(view || overlay) && !exiting && !blocked && !session.paused
 
   function releaseStrip() {
     const active = strip
@@ -51,12 +50,14 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
       const caps = session.capabilities
       if (disposed || session.paused || !caps?.display) return
       if (!view && !overlay && !mainVisible) return
-      if (beside() && !strip && !denied && caps.display.animation && (view || overlay)) {
+      // Glassly broadcasts phone visibility to all apps. Only a blocked
+      // main render tells us we need a strip instead of the normal popup.
+      if (blocked && !strip && !denied && caps.display.animation && (view || overlay)) {
         const result = await session.display.requestSurface({
           id: "evendot", edge: "bottom", size: Math.min(94, Math.floor((caps.display.height ?? 288) / 3)),
           maxTextElements: 3, maxImageElements: 4,
         })
-        if (disposed || session.paused || !beside() || (!view && !overlay)) {
+        if (disposed || session.paused || !blocked || (!view && !overlay)) {
           if (result.status === "granted") await result.surface.release()
           return
         }
@@ -116,9 +117,7 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     draw()
   }
 
-  // Glassly can foreground the miniapp before or after reporting a launch.
-  // Don't expand a previous reply strip into chat. A live request keeps
-  // its own popup until it completes or the wearer cancels it.
+  // An explicit relaunch dismisses old replies without stopping the listener.
   function dismissPrevious() {
     if (!overlay && (view?.kind === "replies" || view?.kind === "notice" || view?.kind === "error")) clear()
   }
@@ -251,20 +250,6 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     if (handlesInput()) move(kind === "menu_down" ? 1 : -1)
   })
   session.onCapabilitiesChange(refresh)
-  session.onVisibilityChange?.(visibility => {
-    denied = blocked = false
-    if (visibility === "foreground") {
-      dismissPrevious()
-      releaseStrip()
-    } else {
-      if (mainVisible) {
-        mainVisible = false
-        void session.display.render([])
-      }
-      held = false
-    }
-    refresh()
-  })
   session.onPause(clear)
   session.onResume(() => draw())
   session.onBeforeDisconnect(() => {

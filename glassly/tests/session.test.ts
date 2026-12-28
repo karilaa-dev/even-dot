@@ -101,8 +101,12 @@ async function launch({permission = true, background = false, saved, source = "p
   }
 }
 
-test("Glassly skips the start screen and keeps the listener running by default", () => {
-  expect(manifest).toMatchObject({alwaysOn: true, startScreen: false})
+test("Even Dot stays out of Glassly's standard app slot and retains the phone page", () => {
+  // A running standard app is the default Back target even with zero frames.
+  expect(manifest).toMatchObject({
+    type: "background", alwaysOn: true, startScreen: false,
+    entry: {background: "background/index.js", ui: "ui/index.html"},
+  })
 })
 
 test("phone setup and permission feedback stay on the phone", async () => {

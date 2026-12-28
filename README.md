@@ -3,7 +3,7 @@
 Talk to your existing ChatGPT Dot from Even Realities G2 glasses.
 Your agent keeps its conversation, memory and tools in ChatGPT.
 
-**[Download Even Dot 1.1.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.2/dev.karilaa.evendot-1.1.2.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
+**[Download Even Dot 1.1.3 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.3/dev.karilaa.evendot-1.1.3.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
 
 This repository contains two components.
 

@@ -14,7 +14,7 @@ function elapse(ms: number) {
 
 function lenses(blocked = false) {
   let frame: RenderElement[] = []
-  let foreground!: (v: string) => void
+  let foreground: ((v: string) => void) | undefined
   let requested = 0, released = 0, main = 0
   let pause!: () => void
   let resume!: () => void
@@ -57,7 +57,8 @@ function lenses(blocked = false) {
     ...display,
     read: () => frame.flatMap(el => el.type === "text" ? [el.text] : []).join("\n"),
     frame: () => frame,
-    visibility: (v: string) => { fake.visibility = v; foreground(v) },
+    visibility: (v: string) => { fake.visibility = v; foreground?.(v) },
+    allowMain: () => { blocked = false },
     totals: () => ({requested, released, main}),
     back: () => swipe({kind: "menu_up"}),
     pause: () => { fake.paused = true; pause() },
@@ -66,8 +67,36 @@ function lenses(blocked = false) {
   }
 }
 
-test("a voice question shares the glasses with another app and gives the strip back", () => {
+test("phone visibility neither claims the glasses at idle nor closes an active voice popup", () => {
   const lens = lenses()
+  lens.visibility("background")
+  elapse(500)
+  expect(lens.handlesInput()).toBeFalse()
+  expect(lens.totals()).toEqual({requested: 0, released: 0, main: 0})
+  lens.capture("")
+  elapse(500)
+  expect(lens.read()).toContain("Listening")
+  expect(lens.handlesInput()).toBeTrue()
+  lens.visibility("foreground")
+  lens.capture("Tell me more")
+  elapse(500)
+  expect(lens.read()).toContain("Tell me more")
+  lens.visibility("background")
+  lens.replies({question: "Tell me more", messages: [{index: 0, text: "More information"}]})
+  elapse(500)
+  lens.visibility("foreground")
+  elapse(500)
+  expect(lens.read()).toContain("More information")
+  expect(lens.totals().requested).toBe(0)
+  lens.select()
+  elapse(500)
+  expect(lens.read()).toBe("")
+  expect(lens.handlesInput()).toBeFalse()
+  lens.disconnect()
+})
+
+test("a voice question shares the glasses with another app and gives the strip back", () => {
+  const lens = lenses(true)
   lens.visibility("background")
   elapse(1000)
   expect(lens.totals()).toEqual({requested: 0, released: 0, main: 0})
@@ -90,7 +119,7 @@ test("a voice question shares the glasses with another app and gives the strip b
   elapse(4700)
   expect(lens.read()).toContain("Look up!")
   elapse(10000)
-  expect(lens.totals()).toEqual({requested: 1, released: 1, main: 0})
+  expect(lens.totals()).toEqual({requested: 1, released: 1, main: 1})
   expect(lens.read()).toBe("")
   lens.disconnect()
 })
@@ -107,8 +136,8 @@ test("blocked main display falls back to a strip, which closes on cancellation",
   expect(vi.getTimerCount()).toBe(0)
 })
 
-test("foregrounding releases an earlier reply strip without opening chat until explicit replay", () => {
-  const lens = lenses()
+test("a relaunch releases the reply strip without opening chat until explicit replay", () => {
+  const lens = lenses(true)
   lens.visibility("background")
   const chat = {question: "Tonight?", messages: [{index: 0, text: "Yes"}]}
   lens.replies(chat)
@@ -116,9 +145,13 @@ test("foregrounding releases an earlier reply strip without opening chat until e
   expect(lens.read()).toContain("Yes")
   lens.visibility("foreground")
   elapse(500)
+  expect(lens.read()).toContain("Yes")
+  lens.dismissPrevious()
+  elapse(500)
   expect(lens.read()).toBe("")
   expect(lens.handlesInput()).toBeFalse()
-  expect(lens.totals()).toEqual({requested: 1, released: 1, main: 0})
+  expect(lens.totals()).toEqual({requested: 1, released: 1, main: 1})
+  lens.allowMain()
   lens.replies(chat)
   elapse(500)
   expect(lens.read()).toContain("Tonight?")

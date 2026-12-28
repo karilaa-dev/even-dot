@@ -9,7 +9,7 @@ the right and each reply in its own bubble on the left.
 ## Install and connect
 
 1. Use Glassly 0.5.9 or later with miniapp support.
-   [Download Even Dot 1.1.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.2/dev.karilaa.evendot-1.1.2.gls)
+   [Download Even Dot 1.1.3 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.3/dev.karilaa.evendot-1.1.3.gls)
    and save the `.gls` file on your phone. You can also
    [build it locally](#build-and-test).
 2. In the Glassly phone app, open the **main Settings screen**. If **Miniapp
@@ -33,11 +33,15 @@ the right and each reply in its own bubble on the left.
 
 ### Listening in the background
 
-After setup, open Even Dot from the glasses menu or the phone. With listening
-enabled, either launch waits silently for your wake phrase. Reopening the app
-keeps earlier replies on the phone and leaves any live dictation running.
-Say your phrase to bring up the listening panel. You can check permissions,
-resume paused listening or replay a reply from the phone.
+Open Even Dot from your glasses or phone. With listening enabled, it waits
+in the background. A double tap while the glasses are idle opens the dashboard
+with Glassly’s [default controls](https://docs.glasslyos.com/app-devs/core-concepts/input/).
+Say your wake phrase to bring up the listening panel, even with the phone locked.
+
+While the popup is active, Glassly handles Back and can offer to exit Even Dot.
+To keep listening, tap once to cancel dictation or dismiss the last page of
+a reply. Once the popup closes, double tap works as it did before. You can
+replay replies from the phone.
 
 Leave [Always On](https://docs.glasslyos.com/app-devs/core-concepts/miniapp-manifest/#always-on-miniapps)
 enabled for Even Dot in Glassly’s app switcher. It is on by default.
@@ -46,9 +50,10 @@ You can close the phone page, switch to Assist and say your usual phrase.
 There is no need to leave an empty Even Dot window open. Use a distinct
 phrase if another assistant listens for “Hey Glassly”.
 
-On G2 with Glassly firmware, a temporary [display strip](https://docs.glasslyos.com/app-devs/core-concepts/display/surfaces/)
-can show live speech and automatically paged replies alongside another
-app. Say **“Cancel”** to dismiss dictation. Gestures stay with the other app.
+If another app blocks the popup, G2 with Glassly firmware can use a temporary
+[display strip](https://docs.glasslyos.com/app-devs/core-concepts/display/surfaces/)
+to show live speech and automatically paged replies. Say **“Cancel”**
+to dismiss dictation. Gestures stay with the other app.
 The strip closes after the last page. Stock G2 lacks shared strips. If
 another app owns the screen, open Even Dot to read the reply on the phone
 or tap **Show on glasses** once the screen is available.
@@ -146,7 +151,7 @@ bun test
 bun run pack
 ```
 
-The Glassly CLI writes `build/dev.karilaa.evendot-1.1.2.gls`. Packing
+The Glassly CLI writes `build/dev.karilaa.evendot-1.1.3.gls`. Packing
 builds a production bundle locally. It does not publish a release.
 The automated tests use synthetic data and no live account.
 
