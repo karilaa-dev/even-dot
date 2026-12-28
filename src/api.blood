@@ -67,6 +67,8 @@ priv struct Chat {
     notices: bool
     separate: bool = false
     expected_turn: str = ""
+    acknowledge: bool = false
+    after: str = ""
 }
 
 // Validate and authenticate before opening a stream or contacting Dot.
@@ -163,6 +165,18 @@ priv fn even_api(req: Request, hash: str, name: str = "", responding: bool = fal
         return .Respond(api_error(400, "expected text or non-streaming messages"))
     }
     chat.separate = format == "messages"
+    let delivery = header(req, "x-even-dot-delivery", "reply")
+    if delivery != "reply" {
+        if delivery != "async" || !chat.separate || checks_replies(chat.text) {
+            return .Respond(api_error(400, "async delivery requires a new messages request"))
+        }
+        chat.acknowledge = true
+    }
+    if (req.headers.any { pair => pair.0.eq_ignore_ascii_case("x-even-dot-after") }) {
+        let after = header(req, "x-even-dot-after")
+        if !chat.acknowledge || !hex_digest(after) { return .Respond(api_error(400, "invalid continuation")) }
+        chat.after = move after
+    }
     if (req.headers.any { pair => pair.0.eq_ignore_ascii_case("x-even-dot-turn") }) {
         let expected = header(req, "x-even-dot-turn")
         if !chat.separate || !hex_digest(expected) || !checks_replies(chat.text) {
@@ -198,6 +212,7 @@ priv fn visible_reply(chat: Chat, move result: Result<DotBatch, Error>) -> Compl
     // Only the opt-in message list retains Markdown. Keep the original
     // label-only text contract for OpenAI-compatible JSON and SSE clients.
     let text = if !batch.messages.is_empty() { link_labels(joined(batch.messages)) }
+        else if chat.acknowledge { "Sent." }
         else if batch.turn.is_empty() { "No recent Dot question to check." }
         else { "No new Dot replies yet." }
     if text.trim().is_empty() { fail .Provider }

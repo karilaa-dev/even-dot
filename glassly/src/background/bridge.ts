@@ -78,7 +78,7 @@ export function isCheck(text: string) {
   return /^[.?!]*\s*check dot replies\s*[.?!]*$/i.test(text.trim())
 }
 
-async function request(connection: Connection, question?: string, turn?: string) {
+async function request(connection: Connection, question?: string, turn?: string, after?: string) {
   const verify = question === undefined
   const headers: Record<string, string> = {
     Authorization: "Bearer " + connection.token,
@@ -88,6 +88,11 @@ async function request(connection: Connection, question?: string, turn?: string)
   if (!verify) {
     headers["Content-Type"] = "application/json"
     if (turn) headers["X-Even-Dot-Turn"] = turn
+    if (!isCheck(question)) {
+      // Older bridges ignore these headers and return the first answer.
+      headers["X-Even-Dot-Delivery"] = "async"
+      if (after) headers["X-Even-Dot-After"] = after
+    }
   }
 
   // The bridge waits up to 45 seconds for an answer. Never replay a POST,
@@ -167,6 +172,7 @@ export function watchActivity(connection: Connection, update: (responding: boole
 
 export interface Batch {
   turn: string | null
+  delivery?: "accepted" | "continued"
   name?: string
   messages: DotMessage[]
   notice: string
@@ -179,7 +185,7 @@ const TURN = /^[a-f0-9]{64}$/
 export function parseBatch(raw: unknown, checking: boolean, expected?: string): Batch {
   const result = raw as {
     choices?: {message?: {content?: unknown}}[]
-    even_dot?: {turn: string; messages: DotMessage[]; name?: string}
+    even_dot?: {turn: string; messages: DotMessage[]; name?: string; delivery?: string}
   }
   const text = result?.choices?.[0]?.message?.content
   if (typeof text !== "string" || !text.trim()) throw new BridgeError(UNCERTAIN)
@@ -192,7 +198,12 @@ export function parseBatch(raw: unknown, checking: boolean, expected?: string): 
   }
   if (!batch || typeof batch.turn !== "string" || !Array.isArray(batch.messages)) throw new BridgeError(UNCERTAIN)
   if (checking && !batch.turn && !batch.messages.length) return {turn: null, messages: [], notice: EXPIRED}
-  if (!TURN.test(batch.turn) || (expected && expected !== batch.turn) || (!checking && !batch.messages.length)) {
+  if (!TURN.test(batch.turn) || (expected && expected !== batch.turn)) throw new BridgeError(UNCERTAIN)
+  const name = agentName(batch.name)
+  if (!checking && !batch.messages.length) {
+    if (batch.delivery === "accepted" || batch.delivery === "continued") {
+      return {turn: batch.turn, delivery: batch.delivery, name, messages: [], notice: ""}
+    }
     throw new BridgeError(UNCERTAIN)
   }
   const seen = new Set<number>()
@@ -202,7 +213,6 @@ export function parseBatch(raw: unknown, checking: boolean, expected?: string): 
     seen.add(item.index)
     return formatMessage(item.index, item.text)
   })
-  const name = agentName(batch.name)
   return {turn: batch.turn, ...(name && {name}), messages, notice: messages.length ? "" : NO_NEW}
 }
 
@@ -216,14 +226,14 @@ export function mergeMessages(current: DotMessage[], batch: Batch): DotMessage[]
   return Array.from(byIndex.values()).sort((a, b) => a.index - b.index)
 }
 
-export async function askDot(connection: Connection, question: string, turn?: string): Promise<Batch> {
+export async function askDot(connection: Connection, question: string, turn?: string, after?: string): Promise<Batch> {
   if (!question.trim() || new TextEncoder().encode(question).length > 65536) {
     throw new BridgeError("Ask a shorter, non-empty question.")
   }
   const checking = isCheck(question)
-  if (turn && (!checking || !TURN.test(turn))) throw new BridgeError("Invalid reply check.")
+  if ((turn && (!checking || !TURN.test(turn))) || (after && (checking || !TURN.test(after)))) throw new BridgeError("Invalid reply check.")
   try {
-    return parseBatch(await request(connection, question, turn), checking, turn)
+    return parseBatch(await request(connection, question, turn, after), checking, turn)
   } catch (error) {
     if (checking && error instanceof BridgeError && error.message === UNCERTAIN) {
       throw new BridgeError("Couldn’t read Dot’s replies. Check ChatGPT.", error.transient)

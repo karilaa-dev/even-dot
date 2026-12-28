@@ -34,7 +34,7 @@ body, h1, h2, p { margin: 0 }
 .shell { max-inline-size: 34rem; margin-inline: auto }
 header { letter-spacing: -.02em; font-size: 1rem }
 header svg { flex-shrink: 0 }
-header > div:first-child > svg { color: var(--text); --dot: var(--accent) }
+.mascot { display: block; width: 30px; height: 30px; border-radius: 9px; background: url("../../icon.svg") center / cover }
 .identity { font-weight: 640; font-size: 1.0625rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 main { padding: .875rem; font-size: .875rem; overflow-wrap: anywhere }
 main:focus { outline: none }
@@ -139,6 +139,13 @@ summary { padding-block: .75rem; color: var(--danger) }
   position: relative; margin-left: auto; max-inline-size: 88%; border-radius: 1rem 1rem .25rem 1rem;
   border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
 }
+.queued { margin-block-start: .5rem }
+.queued .question { border-style: dashed }
+.queued > div {
+  display: flex; justify-content: end; align-items: center; gap: .875rem;
+  font-size: .8125rem; color: var(--muted);
+}
+.queued .quiet { min-block-size: 2.25rem; font-size: inherit }
 .question + .answer, .turn + .waiting { margin-block-start: .75rem }
 .answer + .answer { margin-block-start: .375rem }
 .answer p { color: var(--text); white-space: pre-wrap; user-select: text }

@@ -4,16 +4,6 @@ import {NATIVE_PHRASE, type ScribeOptions, type SetupError, type State} from "..
 import {isNative, wakePhrase} from "../shared/phrase"
 import {Chat} from "./Chat"
 
-function Logo() {
-  return (
-    <svg width="32" height="19" viewBox="0 0 48 26" aria-hidden="true">
-      <path d="M2 6Q1 3 6 3H16Q21 3 21 9L20 14Q19 21 12 21Q5 21 4 15ZM46 6Q47 3 42 3H32Q27 3 27 9L28 14Q29 21 36 21Q43 21 44 15ZM21 9Q24 7 27 9"
-        fill="none" stroke="currentColor" strokeWidth="2.7"/>
-      <circle cx="36" cy="12" r="4" fill="var(--dot)"/>
-    </svg>
-  )
-}
-
 function SetupForm({state, close}: {state: State; close: () => void}) {
   const {settings} = state
   const [name, setName] = useState(settings?.name ?? "")
@@ -27,7 +17,7 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
   const [pending, setPending] = useState(false)
   const [failure, setFailure] = useState<SetupError | null>(null)
   const native = isNative(phrase)
-  const busy = pending || state.saving || state.phase === "asking" || state.phase === "checking"
+  const busy = pending || state.saving || !!state.request
 
   async function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -246,7 +236,7 @@ export function App() {
       paddingLeft: insets.left, paddingRight: insets.right}}>
       <MiniappHeader leftPadding={14} bottomSpacer={false}
         title={chat ? <h1 className="identity" dir="auto">{state?.agent}</h1> : <strong>{editing ? "Settings" : "Even Dot"}</strong>}
-        left={editing ? undefined : <Logo/>} onBack={editing ? () => setEditing(false) : undefined}
+        left={editing ? undefined : <span className="mascot" aria-hidden="true"/>} onBack={editing ? () => setEditing(false) : undefined}
         right={chat && (
           <button className="quiet settings" aria-label="Settings" onClick={() => setEditing(true)}>
             <i className="glyph adjust" aria-hidden="true"/>

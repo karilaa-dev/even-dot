@@ -3,7 +3,7 @@
 Talk to your existing ChatGPT Dot from Even Realities G2 glasses.
 Your agent keeps its conversation, memory and tools in ChatGPT.
 
-**[Download Even Dot 1.2.0 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.0/dev.karilaa.evendot-1.2.0.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
+**[Download Even Dot 1.2.1 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.1/dev.karilaa.evendot-1.2.1.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
 
 This repository contains two components.
 
@@ -128,28 +128,27 @@ unencrypted. To replace credentials, stop the container, repeat setup and start 
 
 ## Dot replies and recovery
 
-The bridge returns **as soon as it finds a verified text reply**. Glassly
-displays each message in its own bubble, keeps formatting and shows link
-names. It checks for additional messages and edits for up to ten minutes
-after a reply, even when voice is paused. Each check is scoped to the
-original question and never resends it.
+Even Dot for Glassly 1.2.1 sends questions and reads replies separately.
+Once ChatGPT acknowledges a message, you can send another while the agent
+is responding. The miniapp checks for answers and edits for ten minutes
+after the last send. It shows messages in arrival order. Say **“Check Dot
+replies”** for an immediate check without resending the question.
 
-Say **“Check Dot replies”** to see any new or edited messages for your last
-question. The bridge checks once without sending a message to Dot. You can
-repeat the check for 10 minutes after the first reply or an acknowledged
-send that timed out. A new question, restart, sign-in or token change
-clears the previous check. All clients share the same record of seen
-replies. The bridge keeps message IDs, timestamps, text hashes and an opaque
-turn handle in memory for this feature.
+The bridge keeps one scoped conversation in memory. Each follow-up from the
+miniapp can include the previous handle to keep watching up to six recent
+questions in one read. A new conversation, restart, sign-in or token change
+ends that watch. The bridge keeps message IDs, timestamps, text hashes and
+opaque handles for this feature. Unsent questions stay on the phone.
 
-Only one Dot question or check can be active. The bridge sends
-a question once, then reads after the acknowledged message ID. A persistent
-signal stream wakes reads immediately, with a 1.5-second fallback while
-waiting. If the phone disconnects, the bridge still waits up to 45 seconds
-total for the first reply.
+For other clients and earlier app versions, the bridge waits for a verified
+text reply for up to 45 seconds, even if the phone disconnects. A persistent
+signal stream wakes reads with a 1.5-second polling fallback. A manual check
+can retrieve late replies for ten minutes after the first answer or an
+acknowledged timeout. The bridge serializes each send or check.
 
-After another user message, the bridge only accepts replies explicitly
-linked to the original question. Avoid simultaneous chats or scheduled
+After a user message outside the watched conversation, the bridge requires
+an explicit link to a watched question until the next recognized send.
+Avoid simultaneous chats or scheduled
 messages in the same DM. Unlinked messages cannot always be distinguished.
 Handle cards and approvals in ChatGPT.
 
@@ -215,7 +214,7 @@ All routes require `Authorization: Bearer <connection-token>`.
 - `GET /v1/models` lists **ChatGPT Dot** with ID `openclaw` and function
   calling disabled.
 - `GET /v1/activity` returns `{"responding":true}` only during an active
-  request with a recent responding signal from the verified agent in the
+  request or async watch with a recent responding signal from the verified agent in the
   paired room. Otherwise it returns `{"responding":false}`. The signal
   expires after ten seconds. This route reads memory and never contacts Dot.
 - `POST /v1/chat/completions` accepts model `openclaw`, optional
@@ -246,11 +245,20 @@ It contains the agent `name`, an opaque `turn` handle and a `messages` array.
 Each message has a stable zero-based `index` and the original Markdown
 `text`. Replace a message at an existing index when an edit arrives.
 
-For a follow-up, send the same format header, the reserved user text
+For independent sends and reads, add `X-Even-Dot-Delivery: async` to a
+new structured question. A verified acknowledgement returns an empty list,
+a new handle and `even_dot.delivery` set to `accepted`. To continue, include
+`X-Even-Dot-After` with the last handle on the next send. A `continued`
+acknowledgement retains message indexes, so edits can update earlier
+bubbles. Use the newest handle for all subsequent reads. Expired or
+unrecognized continuations start a fresh conversation, as does a watch
+that has already indexed 96 messages. Acknowledgements are never replies.
+
+For a read, send the format header, the reserved user text
 `Check Dot replies` and `X-Even-Dot-Turn` set to the returned handle.
 An empty array means there are no updates. An empty handle means that the
 turn expired or changed. A mismatched handle never consumes another
-question’s replies. The handle is accepted only for structured checks.
+question’s replies. Omit the delivery and continuation headers on reads.
 
 ## Building and testing
 

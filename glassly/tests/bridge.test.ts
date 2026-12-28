@@ -116,7 +116,7 @@ test("posts exactly one final text, no history, audio or tracking header on a ne
   expect(init?.method).toBe("POST")
   expect(init?.headers).toEqual({
     Authorization: "Bearer " + settings.token, Accept: "application/json",
-    "Content-Type": "application/json", "X-Even-Dot-Format": "messages",
+    "Content-Type": "application/json", "X-Even-Dot-Format": "messages", "X-Even-Dot-Delivery": "async",
   })
   expect(JSON.parse(String(init?.body))).toEqual({stream: false, model: "openclaw", messages: [{role: "user", content: "Hello?"}]})
   await expect(askDot(settings, "🎉".repeat(16385))).rejects.toThrow("shorter")

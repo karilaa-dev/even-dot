@@ -6,7 +6,7 @@ import {paginate, type Section} from "./pages"
 
 export type Status = "listening" | "transcribing" | "asking" | "checking" | "notice" | "error"
 export type Conversation = {question?: string; messages: DotMessage[]}
-export type View = {kind: Status; text: string; context?: DotMessage[]} | ({kind: "replies"} & Conversation)
+export type View = {kind: Status; text: string; context?: DotMessage[]; queued?: number; docked?: boolean} | ({kind: "replies"} & Conversation)
 interface Reading {
   held?: boolean
   follow?: FollowState
@@ -60,7 +60,8 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
   const gap = 8
   const top = Math.max(42, row + 4)
   const space = Math.max(row, height - 2 * top)
-  const panel = Math.min(width - 32, kind === "listening" ? 288 : voice ? 492 : width)
+  const docked = voice && view.docked && framed
+  const panel = docked ? width - 40 : Math.min(width - 32, kind === "listening" ? 288 : voice ? 492 : width)
   const body = !framed ? width : chat ? width - 2 * (edge + pad) - 32 : panel - 44
   const box = textBoxLines(profile, {w: body, h: height})
   const layout = {
@@ -89,7 +90,7 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
   const firstImages = images - imageCount(outgoing.join(""))
   const available = Math.max(row, layout.height - reserved)
   const messages = kind === "replies" ? view.messages : [{index: -2, text: view.text}]
-  const room = chat || !framed ? layout.height : voice ? row * (rich ? 3 : 2) : Math.max(row, height - 114)
+  const room = chat || !framed ? layout.height : docked ? row : voice ? row * (rich ? 3 : 2) : Math.max(row, height - 114)
   const pages = paginate(messages, {...layout, firstHeight: chat ? available : room, height: room,
     firstImages: chat ? firstImages : images}, kind === "transcribing")
   if (busy) pages.length = 1
@@ -101,7 +102,8 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
     const page = pages[index]
     if (!page) return []
     const title = chat || (!voice && agent !== "Dot") ? clip(lensText(agent, false), Math.max(90, width - 345)) : TITLES[kind]
-    const status = kind === "asking" && responding ? "Responding" : busy ? TITLES[kind] : ""
+    const status = kind === "asking" && view.queued ? "Queued · " + view.queued :
+      kind === "asking" && responding ? "Responding" : busy ? TITLES[kind] : ""
     const more = index + 1 < pages.length
     const count = pages.length > 1 ? (index + 1) + " / " + pages.length : ""
     if (!framed) {
@@ -151,6 +153,26 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
         const bar = {x: cx + offset * (large ? 8 : 6) - 2, y: cy - half, w: 4, h: 2 * half}
         put({id: "wave" + i, type: "rect", box: bar, style: {fill: true, radius: 2, color: 15 - Math.abs(offset)}}, depth + 1, 14, 310)
       }
+    }
+
+    if (docked) {
+      // Keep dictation in the bottom third even for a long question.
+      // Pagination in tail mode keeps the newest spoken words visible.
+      const padY = rich ? 7 : 2
+      const h = (kind === "listening" ? row : 2 * row) + 2 * padY
+      const x = 20, y = height - h - 12
+      rect("panel", x, y, panel, h, 12, 16, depth - 1, true)
+      if (rich) wave(x + 42, y + 7 + Math.round(row / 2), false)
+      const mic = !rich && icon("mic", x + 14, y + padY + Math.round((row - 18) / 2), depth)
+      label("title", title, x + (rich ? 78 : mic ? 42 : 16), y + padY, 15)
+      label("action", "Tap to cancel", x + panel - 18 - size("Tap to cancel"), y + padY, 12)
+      if (kind === "transcribing") {
+        const top = y + padY + row
+        const text = lineText("words", page.text, x + 22, top, depth + 1)
+        put({type: "text", id: "words", box: {x: x + 22, y: top, w: body, h: row},
+          text, style: {font: "builtin", color: 15}}, depth + 1)
+      }
+      return elements
     }
 
     if (!chat) {
@@ -305,8 +327,8 @@ export function withCapture(caps: GlassesCapabilities, chat: RenderElement[], po
   const inset = rich ? 4 : 0
   const top = Math.max(42, row + 4)
   const availableImages = (display.maxImageElements ?? 0) - images
-  const head = chat.filter(el => el.id === "frame" || el.id === "agent" || el.id === "icon-chat")
-  const bubbles = chat.filter(el => el.type === "text" && /^(you|m[0-9]+p[0-9]+)$/.test(el.id ?? ""))
+  const head = chat.filter(el => el.id === "frame" || el.id === "agent" || el.id === "icon-chat" || el.id === "status")
+  const bubbles = chat.filter(el => el.type === "text" && /^(you|past[0-9]+|m[0-9]+p[0-9]+)$/.test(el.id ?? ""))
   const group: RenderElement[][] = []
   let left = ceiling - top - 6
   let slots = free - head.filter(el => el.type !== "image").length
@@ -333,6 +355,9 @@ export function withCapture(caps: GlassesCapabilities, chat: RenderElement[], po
     slots -= cost
     left -= h + 2 * inset + 8
   }
+  // Selection prioritizes the newest visible reply, but keep the
+  // question above its answers when laying the selected bubbles out.
+  group.sort((a, b) => chat.findIndex(el => el.id === a[0].id) - chat.findIndex(el => el.id === b[0].id))
   let y = top
   const back = group.flatMap(parts => {
     const first = parts[0]
@@ -346,7 +371,7 @@ export function withCapture(caps: GlassesCapabilities, chat: RenderElement[], po
   let remaining = availableImages
   const dim = visible.filter(el => el.type !== "image" || remaining-- > 0).map(el => {
     if (!display.animation || (el.type !== "text" && el.type !== "rect" && el.type !== "image")) return el
-    const color = el.type === "rect" ? 3 : 6
+    const color = el.type === "rect" ? 5 : 11
     const plane = display.depth ? {depth: (el.depth ?? 0) - 4} : {}
     return {...el, ...plane, style: {...(el.type !== "image" && el.style), color}}
   })

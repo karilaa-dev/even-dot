@@ -28,6 +28,7 @@ async function launch({permission = true, background = false, saved, source = "p
 } = {}) {
   let hear: ((data: TranscriptionData) => void) | undefined
   let subscriptions = 0
+  let tap!: () => void
   let ready!: () => Promise<void>
   let relaunch!: (source: Source) => void
   let open!: () => void
@@ -52,7 +53,7 @@ async function launch({permission = true, background = false, saved, source = "p
       },
       async requestSurface() { frames.push("requested strip"); return {status: "denied"} },
     },
-    input: {onSemantic() {}},
+    input: {onSemantic(kind: string, cb: () => void) { if (kind === "select") tap = cb }},
     wakeWord: {isAvailable: false},
     transcription: {
       hasPermission: permission,
@@ -90,7 +91,7 @@ async function launch({permission = true, background = false, saved, source = "p
       relaunch(source)
       if (source === "phone") open()
     },
-    subscriptions: () => subscriptions,
+    subscriptions: () => subscriptions, tap,
     read: () => handlers.read({}) as State,
     say: (text: string, isFinal = true) => hear?.({text, isFinal}),
     send: (text: string) => handlers.send({text}),
@@ -264,7 +265,10 @@ test("a new typed question keeps late replies in the correct exchange, even with
   flush()
   vi.advanceTimersByTime(2100)
   expect(p.send("Question two")).toBeTrue()
-  expect(p.send("Another")).toBeFalse()
+  expect(p.send("Another")).toBeTrue()
+  expect(p.read().queue[0].text).toBe("Another")
+  p.event("unqueue", {id: p.read().queue[0].id})
+  expect(p.read().queue).toBeEmpty()
   expect(fetch).toHaveBeenCalledTimes(3)
   finish(batch(1, "Late"))
   flush()
@@ -324,4 +328,124 @@ test("OpenRouter catalog access is verified before saving and never forwarded to
     expect(options?.body).toBeUndefined()
     expect(options?.redirect).toBe("error")
   }
+})
+
+test("voice and text follow-ups queue in order during a reply and the mic stays ready", async () => {
+  const first = Promise.withResolvers<Response>()
+  const second = Promise.withResolvers<Response>()
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(models()).mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise).mockResolvedValueOnce(batch(0, "Three", "c".repeat(64)))
+  const p = await launch()
+  p.say("Hey Mira, first")
+  p.say("Hey Mira, second", false)
+  expect(p.read()).toMatchObject({request: "asking", phase: "transcribing", live: "second", question: "first"})
+  p.say("Hey Mira, second")
+  expect(p.send("third")).toBeTrue()
+  expect(p.read().queue.map(item => item.text)).toEqual(["second", "third"])
+  expect(p.read()).toMatchObject({active: true, phase: "asking", question: "first"})
+  expect(fetch).toHaveBeenCalledTimes(2)
+  flush(260)
+  expect(p.frames.at(-1)).toContain("Queued")
+  first.resolve(batch(0, "One"))
+  flush()
+  expect(p.read()).toMatchObject({phase: "asking", question: "second"})
+  expect(p.read().queue.map(item => item.text)).toEqual(["third"])
+  p.say("Hey Mira")
+  second.resolve(batch(0, "Two", "b".repeat(64)))
+  flush()
+  expect(p.read()).toMatchObject({phase: "listening", question: "second"})
+  expect(fetch).toHaveBeenCalledTimes(3)
+  p.event("cancel")
+  flush()
+  expect(p.read().history.map(h => [h.question, h.messages[0].text])).toEqual([["first", "One"], ["second", "Two"]])
+  expect(p.read()).toMatchObject({phase: "idle", question: "third", active: true, queue: []})
+  expect(fetch.mock.calls.slice(1).map(([, init]) => JSON.parse(String(init?.body)).messages[0].content))
+    .toEqual(["first", "second", "third"])
+  p.disconnect()
+})
+
+test("a failed POST holds queued messages without replaying it and closing drops unsent work", async () => {
+  const second = Promise.withResolvers<Response>()
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValueOnce(models())
+    .mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(second.promise)
+  const p = await launch()
+  p.send("first")
+  p.send("second")
+  p.send("third")
+  flush()
+  expect(p.read().queuePaused).toBeTrue()
+  expect(fetch).toHaveBeenCalledTimes(2)
+  p.event("sendNext")
+  expect(p.read().question).toBe("second")
+  p.disconnect()
+  second.resolve(batch(0, "OK"))
+  flush()
+  expect(fetch).toHaveBeenCalledTimes(3)
+})
+
+test("the next POST reaches an async bridge before either answer and a tap cancels only dictation", async () => {
+  const next = "b".repeat(64)
+  const ack = (handle: string, delivery: string) => Response.json({
+    choices: [{message: {content: "Sent."}}], even_dot: {name: "Mira", turn: handle, delivery, messages: []},
+  })
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(models()).mockResolvedValueOnce(ack(turn, "accepted"))
+    .mockResolvedValueOnce(ack(next, "continued"))
+    .mockResolvedValueOnce(batch(0, "First answer", next))
+    .mockResolvedValueOnce(batch(1, "Second answer", next))
+  const p = await launch()
+  p.say("Hey Mira, one")
+  flush()
+  expect(p.read()).toMatchObject({awaiting: true, phase: "idle", active: true, messages: []})
+  p.say("Hey Mira, two")
+  flush()
+  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(fetch.mock.calls[2][1]?.headers).toMatchObject({"X-Even-Dot-After": turn, "X-Even-Dot-Delivery": "async"})
+  expect(p.read()).toMatchObject({awaiting: true, question: "two", messages: [], queue: []})
+  p.say("Hey Mira")
+  p.say("Third question", false)
+  flush(750)
+  expect(p.frames.at(-1)).toContain("First answer")
+  expect(p.frames.at(-1)).toContain("Third question")
+  expect(p.read()).toMatchObject({phase: "transcribing", live: "Third question"})
+  p.say("Third question continues", false)
+  flush(2100)
+  expect(p.frames.at(-1)).toContain("Second answer")
+  expect(p.frames.at(-1)).toContain("Third question continues")
+  p.tap()
+  flush(400)
+  expect(p.read()).toMatchObject({phase: "idle", active: true, awaiting: false})
+  expect(p.frames.at(-1)).toContain("Second answer")
+  expect(p.frames.at(-1)).not.toContain("Third question")
+  expect(p.read().history[0].question).toBe("one")
+  expect(p.read().messages.map(m => m.text)).toEqual(["First answer", "Second answer"])
+  expect(fetch).toHaveBeenCalledTimes(5)
+  p.disconnect()
+})
+
+test("a continued chat edits earlier bubbles without duplicating them or ending a pending answer", async () => {
+  const next = "c".repeat(64)
+  const ack = (handle: string, delivery: string) => Response.json({
+    choices: [{message: {content: "Sent."}}], even_dot: {turn: handle, delivery, messages: []},
+  })
+  spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(models()).mockResolvedValueOnce(ack(turn, "accepted"))
+    .mockResolvedValueOnce(batch(0, "Original"))
+    .mockResolvedValueOnce(ack(next, "continued"))
+    .mockResolvedValueOnce(batch(0, "Updated", next))
+    .mockResolvedValueOnce(Response.json({responding: true}))
+    .mockResolvedValueOnce(batch(1, "New answer", next))
+  const p = await launch()
+  p.send("first")
+  flush(700)
+  expect(p.read().messages[0].text).toBe("Original")
+  p.send("second")
+  flush(1100)
+  expect(p.read().history[0].messages[0].text).toBe("Updated")
+  expect(p.read()).toMatchObject({messages: [], awaiting: true, responding: true})
+  flush(1550)
+  expect(p.read().messages.map(m => m.text)).toEqual(["New answer"])
+  expect(p.read().awaiting).toBeFalse()
+  p.disconnect()
 })

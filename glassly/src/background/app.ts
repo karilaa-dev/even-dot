@@ -18,11 +18,16 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   let following: ReturnType<typeof followReplies> | undefined
   let stopActivity: ReturnType<typeof watchActivity>
   let responding = false
+  let awaiting = false
+  let feedStart: number | undefined
   let follow: FollowState = "off"
-  let phase: State["phase"] = "starting"
+  let queue: State["queue"] = []
+  let queuedId = 0
+  let queuePaused = false
+  let phase: "idle" | "starting" | "asking" | "checking" = "starting"
   let saving = false
   let closed = false
-  let live = ""
+  let live: string | null = null
   let question = ""
   let id = 0
   let history: Exchange[] = []
@@ -47,8 +52,11 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       scribe: connection.scribe,
     }
     return {
-      phase, settings, agent: agent(), detected: connection?.detected ?? "", enabled: !!connection?.enabled, active: !!voice, saving,
-      live, id, question, follow, responding, notice, error: error || voiceError,
+      phase: live === null ? phase : live ? "transcribing" : "listening",
+      request: phase === "asking" || phase === "checking" ? phase : undefined,
+      queue: queue.slice(), queuePaused, settings,
+      agent: agent(), detected: connection?.detected ?? "", enabled: !!connection?.enabled, active: !!voice, saving,
+      live: live ?? "", id, question, follow, awaiting, responding, notice, error: error || voiceError,
       messages: messages.map(visible),
       history: history.map(item => ({...item, messages: item.messages.map(visible)})),
       nativeAvailable: session.wakeWord.isAvailable, micAllowed: session.transcription.hasPermission,
@@ -58,32 +66,33 @@ export function startEvenDot(session: MiniappSession<Channels>) {
 
   const publish = () => session.ui.send("state", state())
   const busy = () => phase === "starting" || phase === "asking" || phase === "checking" || saving
-  const capturing = () => phase === "listening" || phase === "transcribing"
+  const capturing = () => live !== null
 
   function stopVoice() {
     voice?.stop()
     voice = undefined
-    voiceError = live = ""
-    if (capturing()) phase = "idle"
+    voiceError = ""
+    live = null
   }
 
   function preview(text: string | null) {
-    live = text ?? ""
+    live = text
     if (text === null) {
-      phase = "idle"
       if (unread !== undefined) display.replies({question, messages}, unread)
+      else if (error) display.show("error", error)
+      else if (notice && !messages.length) display.show("notice", notice, 5500)
       else display.cancelCapture()
       unread = undefined
+      drain()
     } else {
       voiceError = ""
-      phase = text ? "transcribing" : "listening"
       display.capture(text)
     }
     publish()
   }
 
   function startVoice() {
-    if (!connection?.enabled || session.paused || closed || voice || busy()) return
+    if (!connection?.enabled || session.paused || closed || voice || saving || phase === "starting") return
     voiceError = ""
     if (!session.transcription.hasPermission) {
       voiceError = "Allow microphone access for Even Dot in Glassly."
@@ -98,14 +107,14 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       stopVoice()
       // Suppress a repeated final that arrives just after a fast answer.
       if (text === lastVoice && Date.now() - lastVoiceAt < 2500) {
-        display.cancelCapture()
         startVoice()
-        publish()
+        preview(null)
         return
       }
       lastVoiceAt = Date.now()
       lastVoice = text
-      void ask(checkCommand(text, agent()) ? CHECK_REPLIES : text)
+      startVoice()
+      if (!submit(text)) preview(null)
     }, message => {
       voiceError = message
       display.show("error", message, 6500)
@@ -122,6 +131,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   }
 
   function endActivity() {
+    awaiting = false
     stopActivity?.()
     stopActivity = undefined
     responding = false
@@ -130,15 +140,38 @@ export function startEvenDot(session: MiniappSession<Channels>) {
 
   function receive(batch: Batch, automatic: boolean) {
     if (batch.turn) turn = batch.turn
-    if (connection && batch.name && !automatic) connection.detected = batch.name
+    if (connection && batch.name && !automatic) {
+      const before = phrase()
+      connection.detected = batch.name
+      if (before !== phrase() && !capturing()) stopVoice()
+    }
+    if (batch.delivery) {
+      awaiting = true
+      if (batch.delivery === "accepted" || feedStart === undefined) feedStart = id
+      return
+    }
+    const start = feedStart
+    if (start !== undefined && batch.turn && batch.messages.length) {
+      // An edit keeps its stable index even after a newer question. Apply
+      // it in place instead of duplicating it in the newest exchange.
+      const fresh = batch.messages.filter(message => {
+        const owner = history.find(h => h.id >= start && h.messages.some(m => m.index === message.index))
+        if (!owner) return true
+        owner.messages = mergeMessages(owner.messages, {...batch, messages: [message]})
+        return false
+      })
+      if (!fresh.length) return
+      batch = {...batch, messages: fresh}
+    }
+    if (batch.messages.length && awaiting) endActivity()
     const prior = new Set(messages.map(message => message.index))
     messages = mergeMessages(messages, batch)
     notice = batch.notice.replace("Dot", () => agent())
     const first = (batch.messages.find(message => !prior.has(message.index)) ?? batch.messages[0])?.index
     if (first !== undefined) {
-      if (capturing() || session.paused) unread ??= first
-      else display.replies({question, messages}, first, automatic)
-    } else if (!automatic) {
+      if (session.paused) unread ??= first
+      else display.replies({question, messages}, first, automatic, capturing())
+    } else if (!automatic && !capturing() && !awaiting) {
       if (messages.length) display.checked(!!batch.turn)
       else display.show("notice", notice, 5500)
     }
@@ -154,27 +187,61 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       },
       status => {
         if (follow === status) return
+        if (status === "off" && awaiting) {
+          endActivity()
+          notice = "Reply watch ended. Check ChatGPT before repeating your message."
+          if (!capturing()) display.show("notice", notice, 5500)
+        }
         follow = status
         display.follow(status)
         publish()
-      }, watchUntil)
+      }, watchUntil, awaiting ? 600 : 2000)
     if (session.paused) following.pause()
   }
 
+  // The bridge serializes turns. Accept follow-ups immediately, but only
+  // take a question out of the queue when its POST can actually begin.
+  function drain() {
+    if (closed || !connection || busy() || capturing() || queuePaused) return
+    const next = queue.shift()
+    if (next) void ask(next.text)
+  }
+
+  function showQueue() {
+    const last = queue.at(-1)
+    if (last && !capturing()) display.show("asking", last.text, 0, messages, queue.length)
+  }
+
+  function submit(text: string) {
+    if (!connection || closed || phase === "starting" || capturing() || !text.trim()) return false
+    if (checkCommand(text, agent()) || isCheck(text)) {
+      if (busy()) return false
+      void ask(CHECK_REPLIES)
+    } else if (busy() || queue.length) {
+      if (saving && phase === "idle") return false
+      queue.push({id: ++queuedId, text: text.trim()})
+      showQueue()
+      drain()
+      publish()
+    } else void ask(text.trim())
+    return true
+  }
+
   async function ask(text: string) {
-    if (!connection || busy()) return
-    stopVoice()
+    if (!connection || busy() || capturing() || closed) return
     const watching = follow !== "off"
     const pending = stopFollowing()
     const previousId = id
     const check = isCheck(text)
+    const after = !check && feedStart !== undefined ? turn : undefined
     phase = check ? "checking" : "asking"
     notice = error = ""
     unread = undefined
     if (!check) {
-      // The chat window keeps a short, in-memory transcript. Only the latest
-      // question goes over the wire or participates in reply checks.
-      if (messages.length) {
+      endActivity()
+      // Only the new question and an opaque continuation handle go over
+      // the wire. Keep the conversation itself local to the phone.
+      if (messages.length || question) {
         history.push({id, question, messages})
         while (history.length > 5 || history.reduce((n, h) =>
           n + h.question.length + h.messages.reduce((total, m) => total + m.text.length, 0), 0) > 24000) history.shift()
@@ -187,7 +254,8 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     }
     publish()
     try {
-      if (check && messages.length) display.check({question, messages})
+      if (check && awaiting) display.cancelCapture()
+      else if (check && messages.length) display.check({question, messages})
       else display.show(phase, check ? "Looking for new messages…" : text, 0, history.at(-1)?.messages)
       const inFlight = pending && await pending
       if (closed) return
@@ -208,29 +276,39 @@ export function startEvenDot(session: MiniappSession<Channels>) {
           publish()
         })
       }
-      const batch = check && inFlight ? inFlight : await askDot(connection, text, check ? turn : undefined)
+      const batch = check && inFlight ? inFlight : await askDot(connection, text, check ? turn : undefined, after)
       if (closed) return
       if (batch.turn && batch.turn !== turn) watchUntil = Date.now() + FOLLOW_MS
+      if (!check && !batch.delivery) feedStart = undefined
+      if (check && !batch.turn) endActivity()
       receive(batch, false)
       if (batch.turn) watchTurn()
       else if (check) watchUntil = 0
     } catch (reason) {
+      if (closed) return
       error = errorMessage(reason).replace("Dot", () => agent())
-      display.show("error", error)
+      queuePaused = queue.length > 0
+      if (!capturing()) display.show("error", error)
       if (check && watching && reason instanceof BridgeError && reason.transient) watchTurn()
+      else endActivity()
     } finally {
-      endActivity()
+      if (!awaiting) endActivity()
       phase = "idle"
       if (!closed) {
         startVoice()
+        drain()
         publish()
       }
     }
   }
 
   function clearTurn() {
+    endActivity()
+    feedStart = undefined
     stopFollowing()
-    question = live = notice = error = lastVoice = ""
+    question = notice = error = lastVoice = ""
+    queue = []
+    queuePaused = false
     messages = []
     history = []
     id++
@@ -268,6 +346,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     } finally {
       saving = false
       startVoice()
+      drain()
       publish()
     }
   }
@@ -278,10 +357,22 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   })
   session.onCapabilitiesChange(publish)
   session.ui.handle("read", state)
-  session.ui.handle("send", ({text}) => {
-    if (!connection || busy() || capturing() || typeof text !== "string" || !text.trim()) return false
-    void ask(checkCommand(text, agent()) ? CHECK_REPLIES : text.trim())
-    return true
+  session.ui.handle("send", ({text}) => typeof text === "string" && submit(text))
+  session.ui.on("unqueue", ({id}) => {
+    const index = queue.findIndex(item => item.id === id)
+    if (index === -1) return
+    queue.splice(index, 1)
+    if (!queue.length) {
+      queuePaused = false
+      if (!capturing() && phase === "asking") display.show("asking", question, 0, history.at(-1)?.messages)
+      else if (!capturing() && phase === "checking") display.check({question, messages})
+    } else showQueue()
+    publish()
+  })
+  session.ui.on("sendNext", () => {
+    if (!queuePaused || busy() || capturing()) return
+    queuePaused = false
+    drain()
   })
   session.ui.handle("connect", async input => {
     if (busy()) return {message: "Wait for the current request to finish."}
@@ -290,7 +381,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     return save(next, true)
   })
   session.ui.on("listen", async ({enabled}) => {
-    if (busy() || capturing() || !connection || typeof enabled !== "boolean") return
+    if (saving || capturing() || !connection || typeof enabled !== "boolean") return
     const failure = await save({...connection, enabled}, false)
     if (failure) {
       error = failure.message
@@ -308,7 +399,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   session.ui.on("check", () => { if (phase === "idle") void ask(CHECK_REPLIES) })
   session.ui.on("cancel", () => voice?.cancel())
   session.ui.on("clear", () => {
-    if (phase !== "idle" || saving) return
+    if (phase !== "idle" || capturing() || saving) return
     clearTurn()
     publish()
   })
@@ -317,7 +408,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   }
   session.ui.on("show", ({id}) => {
     const replay = exchange(id)
-    if (phase === "idle" && replay?.messages.length) display.replies(replay)
+    if (phase === "idle" && !capturing() && replay?.messages.length) display.replies(replay)
   })
   session.ui.on("link", ({id, index, part}) => {
     const target = exchange(id)?.messages.find(m => m.index === index)?.runs?.[part]
@@ -353,9 +444,10 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     activate()
   })
   session.onPause(() => {
-    endActivity()
+    if (!awaiting) endActivity()
     following?.pause()
     stopVoice()
+    drain()
     publish()
   })
   session.onResume(() => {
@@ -371,12 +463,14 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     if (!session.transcription.hasPermission) {
       if (capturing()) display.clear()
       stopVoice()
+      drain()
     }
     startVoice()
     publish()
   })
   session.onBeforeDisconnect(() => {
     closed = true
+    queue = []
     endActivity()
     stopFollowing()
     stopVoice()

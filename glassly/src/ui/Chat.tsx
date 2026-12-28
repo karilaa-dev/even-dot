@@ -75,11 +75,11 @@ function Composer({state}: {state: State}) {
   const [sending, setSending] = useState(false)
   const [issue, setIssue] = useState("")
   const transcript = useRef<HTMLDivElement>(null)
-  const busy = sending || saving || phase === "asking" || phase === "checking"
+  const busy = sending || saving
   const capture = phase === "listening" || phase === "transcribing"
   const phrase = wakePhrase(state.settings?.phrase ?? "", agent)
   const mic = away ? "Glasses disconnected" : !enabled ? "Voice paused" :
-    capture ? live ? "Transcribing…" : "Listening…" : busy ? "Mic on hold" : !active ? "Voice unavailable" :
+    capture ? live ? "Transcribing…" : "Listening…" : !active ? "Voice unavailable" :
       state.question || state.messages.length ? "Listening for “" + phrase + "”" : "Voice on"
   useLayoutEffect(() => {
     const words = transcript.current
@@ -133,24 +133,24 @@ function Composer({state}: {state: State}) {
 }
 
 export function Chat({state, hidden}: {state: State; hidden: boolean}) {
-  const {agent, question, messages, history, phase, error, notice} = state
+  const {agent, question, messages, history, phase, request, queue, error, notice} = state
   const thread = useRef<HTMLDivElement>(null)
   const reading = useRef(false)
   const [below, setBelow] = useState(false)
   const latest = messages.at(-1)
-  const empty = !question && !messages.length && !notice && !history.length && phase !== "checking"
-  const pending = phase === "asking" || phase === "checking"
+  const empty = !question && !messages.length && !notice && !history.length && !queue.length && !request
+  const pending = !!request
   const capture = phase === "listening" || phase === "transcribing"
   const phrase = wakePhrase(state.settings?.phrase ?? "", agent)
-  const status = phase === "asking" ? state.responding ? agent + " is responding" : "Waiting for " + agent :
-    phase === "checking" ? "Checking replies" : ""
+  const status = request === "asking" || state.awaiting ? state.responding ? agent + " is responding" : "Waiting for " + agent :
+    request === "checking" ? "Checking replies" : ""
 
   // Align the first line of a long incoming message with the top of the
   // viewport. If it fits, leave as much earlier conversation visible as possible.
   function goToLatest() {
     const pane = thread.current
     if (!pane || !pane.clientHeight) return
-    const target = pane.querySelector<HTMLElement>("[data-current] > :last-child")
+    const target = pane.querySelector<HTMLElement>(".queued:last-child") ?? pane.querySelector<HTMLElement>("[data-current] > :last-child")
     if (target) {
       const top = target.getBoundingClientRect().top - pane.getBoundingClientRect().top
       pane.scrollTop += top - parseFloat(getComputedStyle(pane).paddingTop)
@@ -158,7 +158,7 @@ export function Chat({state, hidden}: {state: State; hidden: boolean}) {
     reading.current = false
     setBelow(false)
   }
-  useLayoutEffect(goToLatest, [state.id, latest?.index, latest?.text, hidden])
+  useLayoutEffect(goToLatest, [state.id, latest?.index, latest?.text, queue.at(-1)?.id, hidden])
   useLayoutEffect(() => {
     const pane = thread.current
     if (!pane) return
@@ -178,7 +178,7 @@ export function Chat({state, hidden}: {state: State; hidden: boolean}) {
       <div className="thread" ref={thread} role="log" aria-label="Messages" tabIndex={0}
         onScroll={event => {
           const p = event.currentTarget
-          const top = p.querySelector("[data-current] > :last-child")?.getBoundingClientRect().top
+          const top = (p.querySelector(".queued:last-child") ?? p.querySelector("[data-current] > :last-child"))?.getBoundingClientRect().top
           const distance = top === undefined ? 0 : top - p.getBoundingClientRect().top - parseFloat(getComputedStyle(p).paddingTop)
           reading.current = p.scrollHeight - p.scrollTop - p.clientHeight > 8 && Math.abs(distance) > 3
           setBelow(reading.current && distance > 28)
@@ -201,6 +201,16 @@ export function Chat({state, hidden}: {state: State; hidden: boolean}) {
             </div>}
             {notice && <p className="notice">{notice}</p>}
             <div role="alert">{error}</div>
+            {!!queue.length && <div aria-label="Outgoing messages">
+              {queue.map(item => <div className="queued" key={item.id}>
+                <p className="question" dir="auto">{item.text}</p>
+                <div>{state.queuePaused ? "On hold" : "Queued"}
+                  <button className="quiet" onClick={() => glassly.send("unqueue", {id: item.id})}>Remove</button>
+                </div>
+              </div>)}
+            </div>}
+            {state.queuePaused && <button className="quiet" disabled={pending || capture || state.saving}
+              onClick={() => glassly.send("sendNext", {})}>Send next message</button>}
             {!pending && <Actions state={state}/>}
           </>
         )}

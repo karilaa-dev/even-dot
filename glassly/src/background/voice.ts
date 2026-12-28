@@ -5,6 +5,7 @@ import {BAD_AUDIO, NO_AUDIO, openScribe, pcm, type ScribeSession} from "./scribe
 
 // Android may spend up to 9s starting local STT after a native detection.
 export const LISTEN_MS = 15000
+const BUFFER_MS = 800
 
 interface Speech {
   wakeWord: Pick<WakeWordModule, "on">
@@ -25,7 +26,7 @@ export function listen(
   let timer: ReturnType<typeof setTimeout> | undefined
   let deadline = 0
   let armed = false
-  let partial = false
+  let provisionalWake = false
   let ignoreUntil = 0
   let speaker: string | undefined
   let stopped = false
@@ -34,14 +35,17 @@ export function listen(
   let offVad: (() => void) | undefined
   let pending = ""
   let recording = false
+  let cue: number | undefined
+  let buffered = 0
+  const recent: {at: number; bytes: string}[] = []
   let received = false
   let hardStop: ReturnType<typeof setTimeout> | undefined
   let discard: ReturnType<typeof setTimeout> | undefined
 
   function dropAudio() {
     clearTimeout(discard)
-    offAudio?.()
-    offAudio = undefined
+    recent.length = buffered = 0
+    cue = undefined
     pending = ""
     recording = false
   }
@@ -54,7 +58,7 @@ export function listen(
     dropAudio()
     received = false
     deadline = 0
-    armed = partial = false
+    armed = provisionalWake = false
     speaker = undefined
     if (native) {
       offSpeech?.()
@@ -69,6 +73,7 @@ export function listen(
     offWake?.()
     offSpeech?.()
     offVad?.()
+    offAudio?.()
   }
 
   function dismiss() {
@@ -80,7 +85,7 @@ export function listen(
   function cancel() {
     // The engine can finalize an interim transcript after a tap. Drop the
     // rest of that utterance even if the final contains the wake phrase.
-    if (partial && !native && !stream) ignoreUntil = Date.now() + LISTEN_MS
+    if (provisionalWake && !native && !stream) ignoreUntil = Date.now() + LISTEN_MS
     dismiss()
   }
 
@@ -93,46 +98,58 @@ export function listen(
 
   function fail(message: string) {
     if (stopped) return
-    dismiss()
+    if (deadline) dismiss()
+    else reset()
     report(message)
   }
 
+  // Keep one PCM subscription warm. The host may deliver audio and the
+  // wake event on different schedules. Never replay pre-detection frames.
   function captureAudio() {
-    if (offAudio || !speech.mic) return
-    offAudio = speech.mic.onAudioChunk(chunk => {
-      if (stopped || (!stream && !recording)) return
+    offAudio = speech.mic?.onAudioChunk(chunk => {
+      if (stopped || (!native && !stream && !recording)) return
       const bytes = pcm(chunk)
       if (!bytes) return stream ? fail(BAD_AUDIO) : dropAudio()
       if (stream) {
         received = true
         stream.push(bytes)
+      } else if (native) {
+        const at = Date.now()
+        recent.push({at, bytes})
+        buffered += bytes.length
+        while (recent.length && (buffered > 32 * BUFFER_MS || recent[0].at < at - BUFFER_MS)) {
+          buffered -= recent.shift()!.bytes.length
+        }
+        clearTimeout(discard)
+        discard = setTimeout(dropAudio, BUFFER_MS)
       } else if (pending.length + bytes.length <= 32000 * 12) pending += bytes
       else dropAudio()
     })
   }
 
-  function arm(speakerId?: string, inline = false) {
+  function arm(speakerId?: string, inline = false, detectedAt?: number) {
     if (stopped || armed) return
     armed = true
     speaker = speakerId
-    show("")
     if (settings.scribe) {
       if (!speech.mic || !settings.openRouterKey) return fail(NO_AUDIO)
       if (inline && !pending) return fail("Say the wake phrase, then wait for Listening before asking.")
-      clearTimeout(discard)
-      recording = false
+      const now = Date.now()
+      const start = detectedAt !== undefined && detectedAt >= now - BUFFER_MS ? detectedAt : now
+      const first = native ? recent.filter(frame => frame.at > start).map(frame => frame.bytes).join("") :
+        inline ? pending : cue === undefined ? "" : pending.slice(cue)
+      dropAudio()
       stream = openScribe(settings.scribe, settings.openRouterKey, (text, final) => {
         hear({text, isFinal: final}, true)
       }, fail)
       hardStop = setTimeout(() => fail("Listening timed out. Try a shorter question."), 60000)
-      if (inline) {
-        offAudio?.()
-        offAudio = undefined
+      if (first) {
         received = true
-        stream.push(pending)
-      } else captureAudio()
-      pending = ""
+        stream.push(first)
+        if (!armed) return
+      }
     } else if (native) offSpeech = subscribe()
+    show("")
   }
 
   function hear(data: TranscriptionData, cloud = false) {
@@ -142,6 +159,9 @@ export function listen(
       if (cloud) return
     }
     if (native && !armed) return
+    // A fresh standalone wake is safe even if the canceled dictation
+    // never emitted its final. Never submit a canceled inline question.
+    if (ignoreUntil && data.isFinal && afterPhrase(data.text, settings.phrase) === "") ignoreUntil = 0
     if (Date.now() < ignoreUntil) {
       if (data.isFinal) ignoreUntil = 0
       return
@@ -168,8 +188,15 @@ export function listen(
       return
     }
     const question = rest ?? text
-    partial = !data.isFinal
-    if (partial) {
+    provisionalWake = !data.isFinal && rest !== null
+    if (!data.isFinal) {
+      // The wearer can start the question as soon as the first partial
+      // lights up the glasses, even before the wake-only final arrives.
+      if (settings.scribe && !armed && cue === undefined) {
+        cue = pending.length
+        clearTimeout(discard)
+        recording = true
+      }
       show(question)
       return
     }
@@ -192,14 +219,15 @@ export function listen(
     return speech.transcription.on(data => hear(data), {forceLocal: !!settings.scribe || settings.localOnly})
   }
 
-  if (native) offWake = speech.wakeWord.on(() => arm())
+  if (settings.scribe) captureAudio()
+  if (native) offWake = speech.wakeWord.on(({timestamp}) => arm(undefined, false, timestamp))
   else {
     offSpeech = subscribe()
     // A custom phrase and its question can share an utterance. Keep only
     // that speech interval in memory until the local recognizer confirms
     // the prefix. No speculative network session or idle audio upload.
     if (settings.scribe) offVad = speech.mic?.onVoiceActivity(({status}) => {
-      if (stopped || armed || Date.now() < ignoreUntil) return
+      if (stopped || armed || cue !== undefined || Date.now() < ignoreUntil) return
       if (status) {
         if (recording) return
         // A late final for an earlier utterance must never authorize
@@ -207,10 +235,7 @@ export function listen(
         if (pending) return dropAudio()
         recording = true
         discard = setTimeout(dropAudio, 15000)
-        captureAudio()
       } else if (recording) {
-        offAudio?.()
-        offAudio = undefined
         recording = false
         clearTimeout(discard)
         discard = setTimeout(dropAudio, 2500)

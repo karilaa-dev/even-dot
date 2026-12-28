@@ -60,7 +60,7 @@ function device(phrase = "Hey Glassly") {
     },
   }, {...settings, phrase}, text => previews.push(text), q => questions.push(q), error => errors.push(error))
   return {...voice, previews, errors, questions,
-    wake: () => wake?.({phrase: "hey glassly", confidence: 1, timestamp: Date.now()}),
+    wake: (timestamp = Date.now()) => wake?.({phrase: "hey glassly", confidence: 1, timestamp}),
     say: (text: string, isFinal = true, isUser = true) => speech?.({text, isFinal, isUser}),
     activity: (status: boolean) => vad?.({status}),
     audio: (value = "a", format = "pcm_s16le") =>
@@ -93,7 +93,7 @@ test("only bilingual mode requests secondary languages, with mixed speech indepe
 
 test("native wake streams PCM in order after the handshake and sends one final bilingual question", () => {
   const d = device()
-  expect(d.subscribed()).toEqual([true, false, false, false])
+  expect(d.subscribed()).toEqual([true, false, true, false])
   d.audio()
   d.wake()
   d.wake()
@@ -166,7 +166,7 @@ test("custom standalone wake drops wake audio, ignores competing local finals an
   expect(atob(ws.sent[0].audio_base_64)).not.toContain("w")
   ws.event("committed_transcript", "Отмена!")
   expect(d.questions).toBeEmpty()
-  expect(d.subscribed()).toEqual([false, true, false, true])
+  expect(d.subscribed()).toEqual([false, true, true, true])
   d.say("Привет Мира")
   d.audio()
   expect(sockets).toHaveLength(2)
@@ -204,7 +204,7 @@ test("no raw audio, unsupported codecs, interrupted sessions and timeouts never 
   expect(d.errors).toHaveLength(4)
   expect(d.questions).toBeEmpty()
   expect(sockets.every(s => s.closed)).toBeTrue()
-  expect(d.subscribed()).toEqual([true, false, false, false])
+  expect(d.subscribed()).toEqual([true, false, true, false])
   d.stop()
   expect(vi.getTimerCount()).toBe(0)
 })
@@ -235,4 +235,43 @@ test("canceling a Scribe partial does not suppress the next custom wake", () => 
   expect(sockets).toHaveLength(2)
   expect(sockets[0].closed).toBeTrue()
   d.stop()
+})
+
+test("native wake catches PCM delivered after detection but before the wake callback", () => {
+  const d = device()
+  d.audio("x")
+  const when = Date.now()
+  vi.advanceTimersByTime(80)
+  d.audio("a")
+  expect(sockets).toBeEmpty()
+  d.wake(when)
+  d.audio("b")
+  sockets[0].event("session_started")
+  vi.advanceTimersByTime(1000)
+  expect(sockets[0].sent.map(f => atob(f.audio_base_64)).join("")).toBe("a".repeat(320) + "b".repeat(320) + "\0".repeat(3200))
+  d.stop()
+})
+
+test("speech from the listening cue survives wake finalization, VAD gaps and a slow socket", () => {
+  for (const inline of [false, true]) {
+    const d = device("Hey Mira")
+    d.activity(true)
+    d.audio("w")
+    d.say("Hey Mira", false)
+    d.activity(false)
+    d.audio("a")
+    d.activity(true)
+    d.audio("b")
+    expect(d.previews).toEqual([""])
+    expect(sockets).toBeEmpty()
+    d.say(inline ? "Hey Mira, first" : "Hey Mira")
+    d.audio("c")
+    const ws = sockets.pop()!
+    ws.event("session_started")
+    d.audio("d")
+    vi.advanceTimersByTime(1000)
+    const expected = [...(inline ? "wabcd" : "abcd")].map(c => c.repeat(320)).join("")
+    expect(ws.sent.map(f => atob(f.audio_base_64)).join("")).toBe(expected + "\0".repeat(3200))
+    d.stop()
+  }
 })

@@ -134,3 +134,22 @@ test("native wake subscribes only after detection, waits for local STT and relea
   expect(m.questions).toEqual(["Why is the sky blue?"])
   expect(m.subscriptions()).toEqual([false, false])
 })
+
+test("an explicit standalone wake works even if the canceled question never finalized", () => {
+  const m = mic()
+  m.say("Hey Dot")
+  m.interim("don't send this")
+  m.cancel()
+  m.say("Hey Dot")
+  m.say("Try this instead")
+  expect(m.questions).toEqual(["Try this instead"])
+})
+
+test("canceling dictation after a confirmed wake allows a new inline request immediately", () => {
+  const m = mic()
+  m.say("Hey Dot")
+  m.interim("discard this")
+  m.cancel()
+  m.say("Hey Dot, new question")
+  expect(m.questions).toEqual(["new question"])
+})

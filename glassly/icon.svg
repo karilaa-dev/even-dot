@@ -1,5 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
-  <rect width="128" height="128" fill="#103e32"/>
-  <path d="M13 51Q11 43 22 43H45Q57 43 57 55L55 68Q53 84 37 84Q21 84 18 70ZM115 51Q117 43 106 43H83Q71 43 71 55L73 68Q75 84 91 84Q107 84 110 70ZM57 55Q64 50 71 55" fill="none" stroke="#f3faf4" stroke-width="6.5"/>
-  <circle cx="91" cy="63" r="10" fill="#83f1ad"/>
+  <defs>
+    <radialGradient id="night" cx=".4" cy=".22" r=".85">
+      <stop stop-color="#20584f"/>
+      <stop offset="1" stop-color="#041917"/>
+    </radialGradient>
+    <radialGradient id="mint" cx=".36" cy=".21" r=".81">
+      <stop stop-color="#f2ffeb"/>
+      <stop offset=".43" stop-color="#acffda"/>
+      <stop offset=".77" stop-color="#64e6b5"/>
+      <stop offset=".94" stop-color="#23b08b"/>
+      <stop offset="1" stop-color="#21957a"/>
+    </radialGradient>
+    <linearGradient id="lens" x2=".28" y2="1">
+      <stop stop-color="#eafff9"/>
+      <stop offset="1" stop-color="#81efc5"/>
+    </linearGradient>
+    <path id="frames" d="M24 53Q23 49 29 49H51Q60 49 59 59L58 66C56 84 31 84 28 68ZM104 53Q105 49 99 49H77Q68 49 69 59L70 66C72 84 97 84 100 68ZM59 58Q64 54 69 58"/>
+    <g id="eye">
+      <ellipse rx="5.5" ry="8.2" fill="#0b1d20"/>
+      <circle cx="1.7" cy="-4" r="1.55" fill="white"/>
+    </g>
+  </defs>
+  <rect width="128" height="128" fill="url(#night)"/>
+  <g transform="rotate(-6 64 64)">
+    <path fill="url(#mint)" d="M41 33C47 4 85 4 91 34C119 33 126 65 106 80C116 106 89 125 65 108C43 125 14 106 23 81C0 66 12 32 41 33Z"/>
+    <path d="M48 28Q56 15 72 17" fill="none" stroke="#fcfff0" opacity=".65" stroke-width="3.5" stroke-linecap="round"/>
+    <use href="#frames" fill="#308c70" stroke="#197863" stroke-width="6" opacity=".34" y="3"/>
+    <use href="#frames" fill="url(#lens)" stroke="#0b2021" stroke-width="5.75" stroke-linejoin="round"/>
+    <use href="#eye" x="45" y="62"/>
+    <use href="#eye" x="83" y="62"/>
+    <path d="M96 31Q106 30 110 20Q112 30 122 32Q112 34 109 44Q107 34 96 31" fill="#f4ffba"/>
+  </g>
 </svg>

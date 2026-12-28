@@ -189,7 +189,7 @@ priv fn stream(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, dot:
         defer { Shared.with_mutex(state) { mut p => p.responding_until = 0 } }
         subscribe(url, dot, { => watching(state, dot.profile) }, { until =>
             Shared.with_mutex(state) { mut p =>
-                if p.in_turn && p.cfg.login_dir == dot.profile { p.responding_until = until }
+                if (p.in_turn || async_active(p)) && p.cfg.login_dir == dot.profile { p.responding_until = until }
             }
         })?
     }

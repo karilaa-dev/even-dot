@@ -29,7 +29,8 @@ export function stripCards(caps: GlassesCapabilities, strip: NonNullable<Strip["
     draw(index: number, _tick = 0, _direction = 1, reading = {}) {
       const page = pages[index]
       if (!page || maxTextElements < 1) return []
-      const status = view.kind === "asking" ? reading.responding ? "Responding" : "Waiting for reply" :
+      const status = view.kind === "asking" && view.queued ? "Queued · " + view.queued :
+        view.kind === "asking" ? reading.responding ? "Responding" : "Waiting for reply" :
         view.kind === "listening" ? "Listening" : view.kind === "transcribing" ? "Transcribing" :
         view.kind === "checking" ? "Checking replies" : reading.feedback ||
         (pages.length > 1 ? (index + 1) + " / " + pages.length : "")

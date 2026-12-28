@@ -75,6 +75,11 @@ priv fn secure_page(move response: http.Response) -> http.Response {
         .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 }
 
+priv fn async_active(p: Portal) -> bool needs { std.sys.Clock } {
+    if p.recent is .Some(r) { return r.asynchronous && r.expires > std.sys.Clock.now() }
+    false
+}
+
 priv fn reserve_turn(state: Shared<Mutex<Portal>>, hash: str) -> (Dot, str, Option<Receipt>)
     needs { std.sys.Clock } fails { Error } {
     Shared.with_mutex(state) { mut p =>
@@ -82,7 +87,7 @@ priv fn reserve_turn(state: Shared<Mutex<Portal>>, hash: str) -> (Dot, str, Opti
         if hash != p.cfg.token_sha256 { fail Error.Invalid }
         let .Some(active) = p.active else { fail Error.Login }
         p.in_turn = true
-        p.responding_until = 0
+        if !async_active(p) { p.responding_until = 0 }
         if p.recent is .Some(receipt) {
             if std.sys.Clock.now() >= receipt.expires { p.recent = .None }
         }
@@ -99,10 +104,10 @@ priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>
         let .Some(previous) = recent else { return DotBatch {} }
         // An automatic check must never read or consume another client's turn.
         if !chat.expected_turn.is_empty() && chat.expected_turn != previous.sent.turn { return DotBatch {} }
-        check_replies(client, dot, move previous)?
+        check_replies(client, dot, previous.clone())?
     } else {
         let accepted: Option<Sent> = .None
-        ask(client, dot, dir, chat.text, mut accepted) catch {
+        ask(client, dot, dir, chat.text, mut accepted, chat.acknowledge) catch {
             e => {
                 // Keep a verified acknowledgement for late replies. A busy
                 // rejection never invalidates the previous question.
@@ -120,10 +125,23 @@ priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>
             },
         }
     }
+    let delivery = ""
+    if chat.acknowledge {
+        delivery = "accepted"
+        if recent is .Some(old) {
+            if old.asynchronous && old.sent.turn == chat.after && old.shown.len() < 96 {
+                reply.receipt.earlier = old.earlier.clone()
+                if reply.receipt.earlier.len() >= 5 { let _ = reply.receipt.earlier.remove(0) catch { _ => fail .Uncertain } }
+                reply.receipt.earlier.push(old.sent.clone())
+                reply.receipt.shown = old.shown.clone()
+                delivery = "continued"
+            }
+        }
+    }
     Shared.with_mutex(state) { mut p =>
         if p.cfg.token_sha256 == chat.hash { p.recent = .Some(reply.receipt.clone()) }
     }
-    DotBatch { turn: reply.receipt.sent.turn, messages: reply.messages, name: dot.name }
+    DotBatch { turn: reply.receipt.sent.turn, messages: reply.messages, name: dot.name, delivery: move delivery }
 }
 
 priv fn route(state: Shared<Mutex<Portal>>, req: Request) -> Route
@@ -131,7 +149,7 @@ priv fn route(state: Shared<Mutex<Portal>>, req: Request) -> Route
     let (web, hash, name, responding) = Shared.with_mutex(state) { mut p =>
         let token = if p.active.is_some() { p.cfg.token_sha256.clone() } else { "" }
         let name = if p.active is .Some(dot) { dot.name.clone() } else { "" }
-        (!p.web.host.is_empty(), token, name, p.in_turn && p.responding_until > std.sys.Clock.now())
+        (!p.web.host.is_empty(), token, name, (p.in_turn || async_active(p)) && p.responding_until > std.sys.Clock.now())
     }
     if web && !req.path.starts_with("/v1/") {
         let response = Shared.with_mutex(state) { mut p => admin_response(mut p, req) }

@@ -242,3 +242,55 @@ test "message format preserves paragraphs, edits and separate late replies and o
         }
     }
 }
+
+test "async sends return before a read and preserve both replies across a scoped continuation" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture { page: "{}" })
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let format = "X-Even-Dot-Format: messages\r\n"
+            let delivery = "X-Even-Dot-Delivery: async\r\n"
+            let ask = chat_request("hello").replace("Content-Length", "$format${delivery}Content-Length")
+            assert round_trip(state, client, ask)?.contains(r#""delivery":"accepted""#)
+            let first = Shared.with_mutex(state) { mut s =>
+                if s.recent is .Some(r) { r.sent.turn.clone() } else { "" }
+            }
+            assert hex_digest(first)
+            assert !std.sys.Fs.exists(temp.join("pending")?)?
+            Shared.with_mutex(f) { mut v => v.sent_id = "next" }
+            let follow = ask.replace("Content-Length", "X-Even-Dot-After: $first\r\nContent-Length")
+            assert round_trip(state, client, follow)?.contains(r#""delivery":"continued""#)
+            assert (Shared.with_mutex(f) { mut v => (v.sends, v.reads) }) == (2, 0)
+            let second = Shared.with_mutex(state) { mut s =>
+                if s.recent is .Some(r) { r.sent.turn.clone() } else { "" }
+            }
+            assert hex_digest(second) && second != first
+            Shared.with_mutex(f) { mut v =>
+                v.page = r#"{"items":[
+                    {"id":"next","created_at":"2026-01-01T00:00:02Z","account_user_id":"me"},
+                    {"id":"a","created_at":"2026-01-01T00:00:03Z","account_user_id":"bot","reply_root_message_id":"sent","content":{"text":"First"}},
+                    {"id":"b","created_at":"2026-01-01T00:00:04Z","account_user_id":"bot","reply_to":{"message_id":"next"},"content":{"text":"Second"}},
+                    {"id":"c","created_at":"2026-01-01T00:00:05Z","account_user_id":"bot","content":{"text":"Third"}},
+                    {"id":"other","created_at":"2026-01-01T00:00:06Z","account_user_id":"me"},
+                    {"id":"d","created_at":"2026-01-01T00:00:07Z","account_user_id":"bot","content":{"text":"Unrelated"}}
+                ]}"#
+            }
+            let check = chat_request("Check Dot replies").replace("Content-Length", "${format}X-Even-Dot-Turn: $second\r\nContent-Length")
+            assert round_trip(state, client, check.replace(second, first))?.contains("No recent Dot question")
+            let response = round_trip(state, client, check)?
+            assert response.contains(r#""content":"First\n\nSecond\n\nThird""#) && !response.contains("Unrelated")
+            assert round_trip(state, client, check)?.contains("No new Dot replies")
+            assert (Shared.with_mutex(f) { mut v => (v.sends, v.reads) }) == (2, 2)
+        }
+    }
+}

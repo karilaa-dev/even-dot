@@ -9,7 +9,7 @@ the right and each reply in its own bubble on the left.
 ## Install and connect
 
 1. Use Glassly 0.5.9 or later with miniapp support.
-   [Download Even Dot 1.2.0 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.0/dev.karilaa.evendot-1.2.0.gls)
+   [Download Even Dot 1.2.1 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.1/dev.karilaa.evendot-1.2.1.gls)
    and save the `.gls` file on your phone. You can also
    [build it locally](#build-and-test).
 2. In the Glassly phone app, open the **main Settings screen**. If **Miniapp
@@ -112,10 +112,16 @@ wake-up. The Dot bridge receives only the final question. Canceling closes the
 stream and prevents submission to Dot. Audio already streamed has reached the
 transcription service. Sessions end after one question or at most 60 seconds.
 
+Scribe mode keeps a local microphone subscription ready while listening.
+With **Hey Glassly**, it uses a short buffer to recover audio delivered
+between detection and the wake callback. Only frames received after the
+wake timestamp are eligible. With a custom phrase, speech from the first
+listening prompt stays buffered until the phone confirms the phrase.
+
 For a custom phrase and question spoken together, Even Dot can temporarily
 hold up to 12 seconds of the current speech in phone memory. It sends that
 clip, including the phrase, only after local wake confirmation. This needs
-Glassly voice activity events. For the native detector, capture begins at wake.
+Glassly voice activity events for audio before the listening prompt.
 
 OpenRouter Realtime is in alpha. A successful catalog check does not verify
 the WebSocket language options. Glassly must deliver [raw microphone audio](https://docs.glasslyos.com/app-devs/core-concepts/microphone/audio-chunks/)
@@ -129,8 +135,11 @@ the original listener. No bridge update is required.
 
 On G2 with Glassly firmware, your messages and the agent’s replies sit at
 the same depth. They move back together and dim as the mic comes forward.
-Canceling returns to the page you were reading, or closes the panel if
-you started from idle. Stock G2 keeps recent messages above a flat capture panel. See
+When a question or reply is visible, dictation stays at the bottom on
+both G2 firmware versions. Incoming messages appear above it while you
+continue speaking. Tap once to cancel only dictation. The chat stays open
+on your latest reply or the page you had paused. A wake from idle still
+opens just the microphone. See
 [Glassly display capabilities](https://docs.glasslyos.com/app-devs/core-concepts/display/layouts/).
 
 ![The same conversation on stock G2](docs/glasses-stock.png)
@@ -161,13 +170,21 @@ you started from idle. Stock G2 keeps recent messages above a flat capture panel
 
 ### Replies and compatibility
 
+You can speak or type a follow-up before the previous answer arrives.
+With the current bridge, each message goes out as soon as the previous
+send is acknowledged. A single watch covers up to six recent questions.
+The phone displays **Queued** briefly during a send or check, or until
+an older bridge returns its answer. Tap **Remove** to withdraw a queued
+message. If delivery fails, review the queue before tapping **Send next
+message**. Closing the miniapp session discards unsent messages.
+
 Use the bridge from this checkout for automatic name discovery, activity,
 formatted links and exact message boundaries. The miniapp checks for late
 messages and edits every two seconds during a burst, then slows down after
 45 quiet seconds. It retries temporary read failures and checks again on
-reconnect. Checks stop after ten minutes, on a new question or when you
-clear the chat. Each check is scoped to the original question so it cannot
-collect another client’s replies.
+reconnect. Checks stop ten minutes after the last send, when the bridge
+returns an expired handle or when you clear the chat. A check with a stale
+handle cannot collect another client’s replies.
 
 **Check replies** or **“Hey Mira, check Mira replies”** checks the latest
 question without resending it. **Check Dot replies** is also understood.
@@ -191,7 +208,7 @@ bun test
 bun run pack
 ```
 
-The Glassly CLI writes `build/dev.karilaa.evendot-1.2.0.gls`. Packing
+The Glassly CLI writes `build/dev.karilaa.evendot-1.2.1.gls`. Packing
 builds a production bundle locally. It does not publish a release.
 The automated tests use synthetic data and no live account.
 

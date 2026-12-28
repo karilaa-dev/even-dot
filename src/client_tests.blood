@@ -8,6 +8,7 @@ priv struct Fixture {
     empty_reads: u64 = 0
     expected_text: str = "hello"
     sends: u64 = 0
+    sent_id: str = "sent"
     bad_ack: bool = false
     lose_send: bool = false
     status_once: u64 = 0
@@ -31,7 +32,7 @@ priv fn fixture_body(mut f: Fixture, request: Outgoing) -> str fails { Error } {
         if post.request_id != post.idempotency_token || post.content.text != f.expected_text ||
             (std.Uuid.parse(post.request_id) catch { _ => fail .Invalid }).version() != 4 { fail .Invalid }
         let id = if f.bad_ack { "wrong" } else { post.request_id.clone() }
-        return "{\"id\":\"sent\",\"request_id\":\"$id\",\"account_user_id\":\"me\",\"created_at\":\"2026-01-01T00:00:01Z\"}"
+        return "{\"id\":\"${f.sent_id}\",\"request_id\":\"$id\",\"account_user_id\":\"me\",\"created_at\":\"2026-01-01T00:00:01Z\"}"
     }
     if request.url == "$API/messaging/rooms/dm/messages?after=sent&limit=32" {
         f.reads += 1

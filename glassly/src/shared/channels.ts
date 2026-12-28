@@ -51,6 +51,9 @@ export interface Exchange {
 
 export interface State extends Exchange {
   phase: "starting" | "idle" | "listening" | "transcribing" | "asking" | "checking"
+  request?: "asking" | "checking"
+  queue: {id: number; text: string}[]
+  queuePaused: boolean
   settings: Settings | null
   agent: string
   detected: string
@@ -64,6 +67,7 @@ export interface State extends Exchange {
   history: Exchange[]
   live: string
   follow: FollowState
+  awaiting: boolean
   responding: boolean
   notice: string
   error: string
@@ -74,6 +78,8 @@ export interface Channels {
   read: Rpc<{}, State>
   connect: Rpc<Setup, SetupError | null>
   send: Rpc<{text: string}, boolean>
+  unqueue: {id: number}
+  sendNext: {}
   listen: {enabled: boolean}
   cancel: {}
   check: {}

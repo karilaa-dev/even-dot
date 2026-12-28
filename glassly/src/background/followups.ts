@@ -12,6 +12,7 @@ export function followReplies(
   receive: (batch: Batch) => void,
   status?: (state: FollowState) => void,
   until = Date.now() + FOLLOW_MS,
+  initialDelay = 2000,
 ) {
   let stopped = false
   let paused = false
@@ -70,7 +71,7 @@ export function followReplies(
     clearTimeout(indicator)
     return pending
   }
-  schedule(2000)
+  schedule(initialDelay)
   return Object.assign(stop, {
     pause() {
       paused = true

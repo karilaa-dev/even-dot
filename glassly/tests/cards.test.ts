@@ -224,3 +224,20 @@ test("devices with no image slots get readable emoji names, including joined and
     {kind: "replies", messages: [{index: 0, text: "👩🏽‍💻 👍🏽 ❤️"}]})
   expect(deck.pages.map(p => p.text).join(" ")).toBe("[woman technologist] [thumbs up] [red heart]")
 })
+
+for (const cfw of [true, false]) {
+  test("G2 bottom dictation preserves the answer and newest words within display limits, cfw=" + cfw, () => {
+    const caps = g2(cfw)
+    const frame = cards(caps, {kind: "replies", question: "When?",
+      messages: [{index: 0, text: "At sunset."}, {index: 1, text: "Look west."}]}).draw(0)
+    const popup = cards(caps, {kind: "transcribing", docked: true, text: "A long question ".repeat(40) + "ends here"}).draw(0)
+    const combined = withCapture(caps, frame, popup)
+    const panel = combined.find(e => e.id === "mic-panel")
+    if (panel?.type !== "rect") throw new Error("Missing mic panel")
+    expect(panel.box.y).toBeGreaterThanOrEqual(192)
+    expect(combined.some(e => e.type === "text" && e.text.includes("ends here"))).toBeTrue()
+    expect(combined.some(e => e.type === "text" && e.text.includes("Look west."))).toBeTrue()
+    expect(combined.some(e => e.type === "text" && e.text.includes("Tap to cancel"))).toBeTrue()
+    expect(processScene(combined, caps.display, textProfileFor(caps)).dropped).toEqual([])
+  })
+}

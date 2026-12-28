@@ -181,11 +181,11 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     render()
   }
 
-  function show(kind: Status, text = "", duration = VISIBLE_MS, context?: DotMessage[]) {
+  function show(kind: Status, text = "", duration = VISIBLE_MS, context?: DotMessage[], queued?: number) {
     if (session.paused) return
     if (!strip) blocked = false
     reset()
-    view = {kind, text, context}
+    view = {kind, text, context, queued}
     reflow()
     if (duration) timer = setTimeout(hide, duration)
   }
@@ -196,10 +196,10 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     if (session.paused) return
     if (!overlay) {
       if (!strip) blocked = false
-      if (view?.kind !== "replies" || exiting) reset()
+      if ((view?.kind !== "replies" && view?.kind !== "asking" && view?.kind !== "checking") || exiting) reset()
     }
     clearTimeout(timer)
-    overlay = {kind: text ? "transcribing" : "listening", text}
+    overlay = {kind: text ? "transcribing" : "listening", text, docked: !!view}
     const caps = session.capabilities
     popup = caps?.display ? strip?.state ? stripCards(caps, strip.state, overlay, agent()) :
       cards(caps, overlay, agent()) : undefined
@@ -208,14 +208,14 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
 
   function cancelCapture() {
     if (!overlay) return
-    if (!view || strip) return clear()
+    if (!view) return clear()
     overlay = popup = undefined
     started = Date.now()
     render()
-    advance()
+    if (view.kind === "replies") advance()
   }
 
-  function replies(chat: Conversation, focus = chat.messages[0]?.index, append = false) {
+  function replies(chat: Conversation, focus = chat.messages[0]?.index, append = false, keepCapture = false) {
     if (session.paused || !chat.messages.length) return
     // Main may have become available since the last blocked frame, especially
     // on stock firmware where there is no persistent shared display surface.
@@ -223,7 +223,11 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     // Begin the newest delivery at its first line, unless the wearer has
     // explicitly paused automatic reading on an earlier page.
     const anchor = append && held && !exiting ? layout?.pages[index].sections[0] : undefined
+    // Replace the conversation layer only. A reply can land between any
+    // two live transcript updates, including the first and the final one.
+    const mic = keepCapture ? overlay : undefined
     reset()
+    if (mic && mic.kind !== "replies") overlay = {...mic, docked: true}
     held = !!anchor
     started = Date.now()
     view = {kind: "replies", ...chat}
