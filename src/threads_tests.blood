@@ -60,8 +60,15 @@ priv fn exercise_busy_turn(w: TestWorker, queues: Channels) -> bool
         req.body = QUESTION.replace("new", "hello")
         let busy = json_route(w.state, w.client, req)
         let subscribed = true
+        let beat = try receive_signals(mut subscribed, RESPONDING, "dm", "bot")
+        let .Ok(.Some(hint)) = beat else { return false }
+        Shared.with_mutex(w.state) { mut p => p.responding_until = heartbeat_until(hint) }
+        let status = model_request("key")
+        status.path = "/v1/activity"
+        let responding = json_route(w.state, w.client, status)
         let notification = try receive_signals(mut subscribed, ADDED, "dm")
-        models.status == 200 && busy.status == 409 && notification.is_ok()
+        models.status == 200 && busy.status == 409 && notification.is_ok() &&
+            response_text(responding) == r#"{"responding":true}"#
     }
 }
 

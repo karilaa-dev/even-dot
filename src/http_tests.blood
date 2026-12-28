@@ -40,6 +40,10 @@ test "wire requests enforce the API boundary and complete a chunked turn" {
             let get = "GET /v1/models $host"
             let post = "POST $COMPLETIONS $host$auth"
             let models = round_trip(state, client, "$get$auth\r\n")?
+            let activity = "GET /v1/activity $host"
+            assert round_trip(state, client, "$activity\r\n")?.starts_with("HTTP/1.1 401 ")
+            assert round_trip(state, client, "$activity$auth\r\n")?.ends_with(r#"{"responding":false}"#)
+            assert round_trip(state, client, "POST /v1/activity $host$auth\r\n")?.starts_with("HTTP/1.1 405 ")
             assert models.starts_with("HTTP/1.1 200 ") && models.contains("openclaw")
             assert models.contains("ChatGPT Dot") && !models.contains("Access-Control-")
             assert round_trip(state, client, "OPTIONS /v1/models $host\r\n")?.starts_with("HTTP/1.1 401 ")
@@ -183,5 +187,58 @@ priv fn json_route(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, 
     match route(state, req) {
         .Respond(response) => response,
         .Chat(chat) => json_completion(complete(state, client, chat)),
+    }
+}
+
+test "message format preserves paragraphs, edits and separate late replies and only checks its own turn" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let page = r#"{"items":[
+            {"id":"a","created_at":"2026-01-01T00:00:02Z","account_user_id":"bot","content":{"text":"First\n\nparagraph"}},
+            {"id":"b","created_at":"2026-01-01T00:00:03Z","account_user_id":"bot","content":{"text":"[Second](https://example.invalid)"}}
+        ]}"#
+        let room = ROOM_JSON.replace("\"bot\"", "\"bot\",\"display_name\":\"Atlas\"")
+        let f = Shared.new_mutex(Fixture { page: page.clone(), room })
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let format = "X-Even-Dot-Format: messages\r\n"
+            let models = "GET /v1/models HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\n"
+            assert !round_trip(state, client, "$models\r\n")?.contains("Atlas")
+            assert round_trip(state, client, "$models$format\r\n")?.contains(r#""even_dot":{"name":"Atlas","activity":true}"#)
+            assert !round_trip(state, client, "$models$format\r\n".replace("Bearer key", "Bearer bad"))?.contains("Atlas")
+            let ask = chat_request("hello").replace("Content-Length", "${format}Content-Length")
+            let response = round_trip(state, client, ask)?
+            assert response.contains(r#""name":"Atlas""#)
+            assert response.contains(r#""content":"First\n\nparagraph\n\nSecond""#)
+            assert response.contains(r#""messages":[{"index":0,"text":"First\n\nparagraph"},{"index":1,"text":"[Second](https://example.invalid)"}]"#)
+            let turn = Shared.with_mutex(state) { mut s =>
+                if s.recent is .Some(r) { r.sent.turn.clone() } else { "" }
+            }
+            assert hex_digest(turn) && response.contains("\"even_dot\":{\"turn\":\"$turn\"")
+            let scoped = "${format}X-Even-Dot-Turn: $turn\r\nContent-Length"
+            let check = chat_request("Check Dot replies").replace("Content-Length", scoped)
+            let unchanged = round_trip(state, client, check)?
+            assert unchanged.contains("No new Dot replies") && unchanged.contains("\"turn\":\"$turn\",\"messages\":[]")
+            Shared.with_mutex(f) { mut v =>
+                v.page = page.replace("First", "Changed").replace("\"b\"", "\"later\"")
+            }
+            let update = round_trip(state, client, check)?
+            assert update.contains(r#""messages":[{"index":0,"text":"Changed\n\nparagraph"},{"index":2,"text":"[Second](https://example.invalid)"}]"#)
+            assert round_trip(state, client, ask)?.starts_with("HTTP/1.1 200 ")
+            Shared.with_mutex(f) { mut v => v.page = ANSWER_JSON }
+            let stale = round_trip(state, client, check)?
+            assert stale.contains("No recent Dot question") && stale.contains(r#""turn":"","messages":[]"#)
+            assert (Shared.with_mutex(f) { mut v => (v.sends, v.reads) }) == (2, 4)
+            assert round_trip(state, client, chat_request("Check Dot replies"))?.contains(r#""content":"hi""#)
+        }
     }
 }

@@ -8,7 +8,7 @@ priv const POLL_INTERVAL: u64 = 1_500_000_000
 priv const CHECK_WINDOW: u64 = 10 * 60 * SECOND
 
 priv struct Reply {
-    text: str
+    messages: Vec<DotMessage>
     receipt: Receipt
 }
 
@@ -19,11 +19,10 @@ priv fn checks_replies(text: str) -> bool {
 priv fn check_replies(client: Shared<Mutex<Client>>, dot: Dot, move receipt: Receipt) -> Reply
     needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
     // A failed check is read-only. It must never put the room into recovery.
-    let text = read_reply(client, dot, mut receipt, std.sys.Clock.now() + 10 * SECOND) catch {
+    let messages = read_reply(client, dot, mut receipt, std.sys.Clock.now() + 10 * SECOND) catch {
         _ => fail .Provider
     }
-    if text.is_empty() { text = "No new Dot replies yet." }
-    Reply { text: move text, receipt: move receipt }
+    Reply { messages: move messages, receipt: move receipt }
 }
 
 priv shareable service Wake {
@@ -62,6 +61,8 @@ priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadli
     let path = "/messaging/rooms/${escape(dot.room)}/messages"
     let response = api(client, dot.profile, path, deadline, body)?
     let sent = acknowledgement(response, key, dot.own)?
+    // Scope follow-up checks to this send without exposing an upstream ID.
+    sent.turn = std.enc.hex_str(digest(key))
     accepted = .Some(sent.clone())
     let receipt = Receipt { sent: move sent }
     loop {
@@ -73,7 +74,7 @@ priv fn send_and_wait(client: Shared<Mutex<Client>>, dot: Dot, text: str, deadli
             .Ok(reply) => {
                 if !reply.is_empty() {
                     receipt.expires = std.sys.Clock.now() + CHECK_WINDOW
-                    return Reply { text: reply.clone(), receipt: move receipt }
+                    return Reply { messages: reply.clone(), receipt: move receipt }
                 }
             },
             .Err(Error.Transport) => {}, // A transient read can safely be repeated.

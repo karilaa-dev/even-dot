@@ -5,6 +5,7 @@ priv const MAX_MESSAGES: u64 = 4 * 32 // Four pages per question.
 priv struct Sent {
     id: str
     created: i64
+    turn: str = ""
 }
 
 // Only the latest question is available for a voice check. Keep IDs and
@@ -35,8 +36,32 @@ priv struct Window {
     items: Vec<Candidate> = []
 }
 
-priv fn unseen_text(window: Window, mut shown: Vec<Shown>) -> str needs { Crypto } fails { Error } {
+// Stable positions let a client replace an edited message without exposing
+// ChatGPT message IDs. Paragraphs inside one message stay together.
+@derive(std.Json)
+priv struct DotMessage {
+    index: u64
+    text: str
+}
+
+@derive(std.Json)
+priv struct DotBatch {
+    turn: str = ""
+    messages: Vec<DotMessage> = []
+    name: str = ""
+}
+
+priv fn joined(messages: Vec<DotMessage>) -> str {
     let out = ""
+    for part in messages {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(part.text)
+    }
+    out
+}
+
+priv fn unseen_messages(window: Window, mut shown: Vec<Shown>) -> Vec<DotMessage> needs { Crypto } fails { Error } {
+    let out: Vec<DotMessage> = []
     let another_turn = false
     for part in window.items {
         if part.own {
@@ -49,15 +74,16 @@ priv fn unseen_text(window: Window, mut shown: Vec<Shown>) -> str needs { Crypto
         if !part.root.is_empty() && !(shown.any { item => item.id == part.root }) { continue }
         if !part.parent.is_empty() && !(shown.any { item => item.id == part.parent }) { continue }
         let hash = digest(part.text)
-        if (shown.find_index { item => item.id == part.id }) is .Some(i) {
+        let index = if (shown.find_index { item => item.id == part.id }) is .Some(i) {
             if shown[i].hash == hash { continue }
             shown[i].hash = hash
+            i
         } else {
             if shown.len() >= MAX_MESSAGES { fail .Uncertain }
             shown.push(Shown { id: part.id.clone(), hash })
+            shown.len() - 1
         }
-        if !out.is_empty() { out.push("\n\n") }
-        out.push(part.text)
+        out.push(DotMessage { index, text: part.text.clone() })
     }
     out
 }
@@ -156,7 +182,7 @@ priv fn read_page(mut window: Window, dot: Dot, sent: Sent, body: str) -> str fa
     } catch { _ => fail .Uncertain }
 }
 
-priv fn read_reply(client: Shared<Mutex<Client>>, dot: Dot, mut receipt: Receipt, deadline: u64) -> str
+priv fn read_reply(client: Shared<Mutex<Client>>, dot: Dot, mut receipt: Receipt, deadline: u64) -> Vec<DotMessage>
     needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } fails { Error } {
     let path = "/messaging/rooms/${escape(dot.room)}/messages"
     let window = Window {}
@@ -164,7 +190,7 @@ priv fn read_reply(client: Shared<Mutex<Client>>, dot: Dot, mut receipt: Receipt
     for page in 0..4 {
         let body = api(client, dot.profile, "$path?after=${escape(after)}&limit=32", deadline)?
         let next = read_page(mut window, dot, receipt.sent, body)?
-        if next.is_empty() { return unseen_text(window, mut receipt.shown)? }
+        if next.is_empty() { return unseen_messages(window, mut receipt.shown)? }
         if next == receipt.sent.id || next == after { fail .Uncertain }
         after = move next
     }

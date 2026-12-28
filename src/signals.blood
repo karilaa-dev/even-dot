@@ -10,19 +10,46 @@ priv fn socket_url(body: str) -> str fails { Error } {
     url
 }
 
-priv fn signal_matches(frame: std.json.Cursor, room: str) -> bool fails { std.json.Bad } {
-    if frame.str_or("type", "")? != "message" || frame.str_or("topic_id", "")? != TOPIC { return false }
-    let signal = frame.field("payload")?
-    let kind = signal.str_or("type", "")?
-    if kind != "calpico-message-add" && kind != "calpico-message-update" { return false }
-    let payload = signal.field("payload")?
-    let id = payload.str_or("room_id", "")?
-    if !id.is_empty() { return id == room }
-    payload.field("room")?.str_or("id", "")? == room
+@derive(Copy)
+priv struct Heartbeat {
+    typing: bool
+    timestamp: f64
 }
 
-priv fn receive_signals(mut subscribed: bool, data: [u8], room: str) needs { Wake } fails { Error } {
-    let frames = document(data) catch { std.json.Bad { .. } => return }
+// Heartbeats are a display hint only. They must not wake a message read,
+// extend a turn or substitute for a verified reply.
+priv fn room_signal(frame: std.json.Cursor, room: str, sender: str) -> Option<Heartbeat>
+    needs { Wake } fails { std.json.Bad } {
+    if frame.str_or("type", "")? != "message" || frame.str_or("topic_id", "")? != TOPIC { return .None }
+    let signal = frame.field("payload")?
+    let kind = signal.str_or("type", "")?
+    let payload = signal.field("payload")?
+    let id = payload.str_or("room_id", "")?
+    if id.is_empty() { id = payload.field("room")?.str_or("id", "")? }
+    if id != room { return .None }
+    if kind == "calpico-message-add" || kind == "calpico-message-update" {
+        Wake.notify()
+    } else if kind == "calpico-is-responding-heartbeat" && !sender.is_empty() {
+        let source = payload.field("source")?
+        if source.str_or("role", "")? == "user" && source.str_or("account_user_id", "")? == sender {
+            return .Some(Heartbeat { typing: payload.bool_or("typing", true)?, timestamp: payload.f64_or("timestamp", 0.0)? })
+        }
+    }
+    .None
+}
+
+priv fn heartbeat_until(beat: Heartbeat) -> u64 needs { std.sys.Clock } {
+    if !beat.typing { return 0 }
+    let age = if beat.timestamp > 0.0 { std.sys.Clock.wall().ns.to_f64() / 1e9 - beat.timestamp } else { 0.0 }
+    if age >= 10.0 || age < -10.0 { return 0 }
+    let elapsed = if age > 0.0 { (age * 1e9).to_u64() } else { 0 }
+    std.sys.Clock.now() + 10 * SECOND - elapsed
+}
+
+priv fn receive_signals(mut subscribed: bool, data: [u8], room: str, sender: str = "") -> Option<Heartbeat>
+    needs { Wake } fails { Error } {
+    let frames = document(data) catch { std.json.Bad { .. } => return .None }
+    let latest: Option<Heartbeat> = .None
     loop {
         let .Some(frame) = (frames.next_elem() ?? .None) else { break }
         if (frame.i64_or("id", 0) ?? 0) == 2 {
@@ -33,10 +60,11 @@ priv fn receive_signals(mut subscribed: bool, data: [u8], room: str) needs { Wak
             if !ok { fail .Provider }
             subscribed = true
             Wake.notify()
-        } else if subscribed && (signal_matches(frame, room) ?? false) {
-            Wake.notify()
+        } else if subscribed {
+            if (room_signal(frame, room, sender) ?? .None) is .Some(beat) { latest = .Some(beat) }
         }
     }
+    latest
 }
 
 priv fn poll_socket(fd: i32, interest: i16, wait_ms: i32) -> bool needs { std.os.Libc } fails { Error } {
@@ -85,7 +113,7 @@ priv fn ws_write(handle: u64, fd: i32, data: str, flags: u32) needs { Curl, std.
     }
 }
 
-priv fn watch_socket(handle: u64, room: str, active: () -> bool)
+priv fn watch_socket(handle: u64, dot: Dot, active: () -> bool, activity: u64 -> ())
     needs { Wake, Curl, std.os.Libc, std.sys.Clock } fails { Error } {
     let raw = info(handle, CURLINFO_ACTIVESOCKET)?
     if raw > 0x7fff_ffff { fail .Transport }
@@ -122,13 +150,15 @@ priv fn watch_socket(handle: u64, room: str, active: () -> bool)
         if message.len() + count[0] > 4_194_304 { fail .Provider }
         message.push_bytes(chunk[0..count[0]])
         if frame.left == 0 && (frame.flags & WS_MORE) == 0 {
-            receive_signals(mut subscribed, message, room)?
+            if receive_signals(mut subscribed, message, dot.room, dot.sender)? is .Some(beat) {
+                activity(heartbeat_until(beat))
+            }
             message.clear()
         }
     }
 }
 
-priv fn subscribe(url: str, room: str, active: () -> bool)
+priv fn subscribe(url: str, dot: Dot, active: () -> bool, activity: u64 -> ())
     needs { Wake, Curl, std.os.Libc, std.sys.Clock } fails { Error } {
     // Keep error responses from a failed upgrade out of stdout.
     let sink: [u8; 4096] = [0; 4096]
@@ -144,7 +174,7 @@ priv fn subscribe(url: str, room: str, active: () -> bool)
         set_option(handle, CURLOPT_WRITEDATA, file)?
         if Curl.perform(handle) != 0 { fail .Transport }
     }
-    watch_socket(handle, room, active)?
+    watch_socket(handle, dot, active, activity)?
 }
 
 priv fn watching(state: Shared<Mutex<Portal>>, profile: str) -> bool {
@@ -156,7 +186,12 @@ priv fn stream(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, dot:
     let body = api(client, dot.profile, "/celsius/ws/user", std.sys.Clock.now() + REPLY_TIMEOUT)?
     let url = socket_url(body)?
     if watching(state, dot.profile) {
-        subscribe(url, dot.room, { => watching(state, dot.profile) })?
+        defer { Shared.with_mutex(state) { mut p => p.responding_until = 0 } }
+        subscribe(url, dot, { => watching(state, dot.profile) }, { until =>
+            Shared.with_mutex(state) { mut p =>
+                if p.in_turn && p.cfg.login_dir == dot.profile { p.responding_until = until }
+            }
+        })?
     }
 }
 

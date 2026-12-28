@@ -27,7 +27,7 @@ priv fn stream_completion(socket: std.os.Fd, state: Shared<Mutex<Portal>>, clien
     // is needed to avoid a duplicate send when the user checks again.
     match complete(state, client, chat) {
         .Ok(reply) => {
-            send_content(socket, prefix, reply, deadline)?
+            send_content(socket, prefix, reply.text, deadline)?
             tx.push_str(chat_chunk(prefix, "{}", "\"stop\""))
         },
         .Err(_) => tx.push_str("data: {\"error\":{\"message\":\"Dot unavailable\"}}\n\n"),

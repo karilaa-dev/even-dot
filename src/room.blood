@@ -11,6 +11,27 @@ priv struct Dot {
     own: str
     sender: str
     profile: str
+    name: str = ""
+}
+
+// Display metadata is optional and never participates in room identity.
+priv fn display_name(fields: std.json.Cursor) -> str {
+    for key in ["display_name", "name"] {
+        let value = fields.str_or(key, "") ?? ""
+        if value.len() > 160 || value.trim().is_empty() { continue }
+        for i in 0..value.len() {
+            if value.byte(i) < 32 || value.byte(i) == 127 { return "" }
+        }
+        return value.trim().clone()
+    }
+    ""
+}
+
+priv fn agent_name(details: str) -> str fails { std.json.Bad } {
+    let fields = document(details)?
+    let name = display_name(fields)
+    if name.is_empty() && fields.opt_field("profile")? is .Some(profile) { return display_name(profile) }
+    name
 }
 
 priv fn binding(dot: Dot, id: Identity) -> str needs { Crypto } {
@@ -48,6 +69,7 @@ priv fn verified_room(s: Selection, id: Identity, profile: str, bytes: str) -> D
         let members = room.field("members")?
         let own = ""
         let sender = ""
+        let name = ""
         let count: u64 = 0
         while members.next_elem()? is .Some(member) {
             count += 1
@@ -59,10 +81,11 @@ priv fn verified_room(s: Selection, id: Identity, profile: str, bytes: str) -> D
                 own = move user
             } else if aeon == s.aeon {
                 sender = move user
+                name = display_name(member)
             }
         }
         if own.is_empty() || sender.is_empty() { fail Error.Room }
-        Dot { room: s.room.clone(), own: move own, sender: move sender, profile: profile.clone() }
+        Dot { room: s.room.clone(), own: move own, sender: move sender, profile: profile.clone(), name: move name }
     } catch { _ => fail .Room }
 }
 
@@ -77,5 +100,7 @@ priv fn connect(client: Shared<Mutex<Client>>, deadline: u64) -> Dot
     let id = Shared.with_mutex(client) { mut c => c.id.clone() }
     let dot = verified_room(s, id, profile, data)?
     if !expected.is_empty() && binding(dot, id) != expected { fail .Room }
+    let name = agent_name(details) ?? ""
+    if !name.is_empty() { dot.name = move name }
     dot
 }

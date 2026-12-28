@@ -2,11 +2,33 @@ namespace even_dot
 
 priv const SUBSCRIBED: str = r#"[{"id":2,"reply":{"type":"subscribe","topic_id":"calpico-chatgpt-messaging"}}]"#
 priv const ADDED: str = r#"[{"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-message-add","payload":{"room_id":"dm","message":{"account_user_id":"bot","id":"answer"}}}}]"#
+priv const RESPONDING: str = r#"[{"type":"message","topic_id":"calpico-chatgpt-messaging","payload":{"type":"calpico-is-responding-heartbeat","payload":{"room_id":"dm","source":{"role":"user","account_user_id":"bot"},"typing":true}}}]"#
 
 priv layer CountingWake(count: Shared<Mutex<u64>>): Wake {
     fn notify() { Shared.with_mutex(count) { mut n => n += 1 } }
     fn drain() {}
     fn wait(timeout_ns: u64) fails { Error } {}
+}
+
+test "responding hints require the verified agent, expire and never trigger a message read" {
+    let count = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex(move count)
+    provide { CountingWake(count), std.sys.Clock.Test } {
+        let subscribed = false
+        assert receive_signals(mut subscribed, RESPONDING, "dm", "bot")?.is_none()
+        subscribed = true
+        assert receive_signals(mut subscribed, RESPONDING, "dm", "me")?.is_none()
+        assert receive_signals(mut subscribed, RESPONDING, "other", "bot")?.is_none()
+        assert receive_signals(mut subscribed, RESPONDING.replace("\"user\"", "\"other\""), "dm", "bot")?.is_none()
+        let .Some(hint) = receive_signals(mut subscribed, RESPONDING, "dm", "bot")? else { assert false; return }
+        let until = heartbeat_until(hint)
+        assert until == std.sys.Clock.now() + 10 * SECOND
+        let .Some(stop) = receive_signals(mut subscribed, RESPONDING.replace("true", "false"), "dm", "bot")? else { assert false; return }
+        assert heartbeat_until(stop) == 0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20_000_000_000 })
+        assert heartbeat_until(Heartbeat { typing: true, timestamp: 1.0 }) == 0
+        assert (Shared.with_mutex(count) { mut n => n }) == 0
+    }
 }
 
 test "signals require the right secure origin, subscription, topic and room" {
@@ -105,9 +127,9 @@ test "loopback websocket handshake, subscription, resync and fragmented message"
 priv fn count_socket_events(calls: Shared<Mutex<u64>>, port: u16) -> bool
     needs { Curl, std.sys.Clock, std.os.Libc } {
     provide { CountingWake(calls) } {
-        let active = try subscribe("ws://127.0.0.1:$port/signals", "dm", { =>
+        let active = try subscribe("ws://127.0.0.1:$port/signals", test_dot(), { =>
             (Shared.with_mutex(calls) { mut n => n }) < 2
-        })
+        }, { _ => () })
         active.is_ok()
     }
 }

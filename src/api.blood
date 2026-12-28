@@ -65,6 +65,8 @@ priv struct Chat {
     text: str
     stream: bool
     notices: bool
+    separate: bool = false
+    expected_turn: str = ""
 }
 
 // Validate and authenticate before opening a stream or contacting Dot.
@@ -133,13 +135,21 @@ priv fn parse_chat(req: Request, hash: str) -> Chat fails { std.json.Bad } {
     Chat { hash: hash.clone(), text: move text, stream, notices: stream || header(req, "x-openclaw-agent-id") == "main" }
 }
 
-priv fn even_api(req: Request, hash: str) -> Route needs { Crypto } {
+priv fn even_api(req: Request, hash: str, name: str = "", responding: bool = false) -> Route needs { Crypto } {
     if !authorized(req, hash) {
         return .Respond(api_error(401, "unauthorized").with_header("WWW-Authenticate", "Bearer"))
     }
+    if req.path == "/v1/activity" {
+        if !(req.method is .Get) { return .Respond(api_error(405, "method not allowed").with_header("Allow", "GET")) }
+        return .Respond(api_json(200, "{\"responding\":${std.json.encode(responding)}}"))
+    }
     if req.path == MODELS {
         if !(req.method is .Get) { return .Respond(api_error(405, "method not allowed").with_header("Allow", "GET")) }
-        return .Respond(api_json(200, r#"{"object":"list","data":[{"id":"openclaw","object":"model","model_spec":{"name":"ChatGPT Dot","capabilities":{"supportsFunctionCalling":false}}}]}"#))
+        let catalog = r#"{"object":"list","data":[{"id":"openclaw","object":"model","model_spec":{"name":"ChatGPT Dot","capabilities":{"supportsFunctionCalling":false}}}]"#
+        let extra = if header(req, "x-even-dot-format") == "messages" {
+            ",\"even_dot\":{\"name\":${std.json.encode(name)},\"activity\":true}"
+        } else { "" }
+        return .Respond(api_json(200, "$catalog$extra}"))
     }
     if req.path != COMPLETIONS { return .Respond(api_error(404, "unknown route")) }
     if !(req.method is .Post) { return .Respond(api_error(405, "method not allowed").with_header("Allow", "POST")) }
@@ -148,33 +158,60 @@ priv fn even_api(req: Request, hash: str) -> Route needs { Crypto } {
     let chat = parse_chat(req, hash) catch {
         std.json.Bad { .. } => return .Respond(api_error(400, "expected model openclaw and text messages"))
     }
+    let format = header(req, "x-even-dot-format", "text")
+    if format != "text" && (format != "messages" || chat.stream) {
+        return .Respond(api_error(400, "expected text or non-streaming messages"))
+    }
+    chat.separate = format == "messages"
+    if (req.headers.any { pair => pair.0.eq_ignore_ascii_case("x-even-dot-turn") }) {
+        let expected = header(req, "x-even-dot-turn")
+        if !chat.separate || !hex_digest(expected) || !checks_replies(chat.text) {
+            return .Respond(api_error(400, "turn handles are only for message checks"))
+        }
+        chat.expected_turn = move expected
+    }
     if chat.text.len() > MAX_BODY { return .Respond(api_error(413, "user text exceeds 64 KiB")) }
     .Chat(move chat)
 }
 
-priv fn visible_reply(chat: Chat, result: Result<str, Error>) -> str fails { Error } {
-    let reply = match result {
-        .Ok(value) => value.clone(),
+priv struct Completion {
+    text: str
+    batch: Option<DotBatch> = .None
+}
+
+priv fn visible_reply(chat: Chat, move result: Result<DotBatch, Error>) -> Completion fails { Error } {
+    let batch = match move result {
+        .Ok(value) => value,
         .Err(err) => {
             // Both assistants need a readable notice to avoid suggesting a
             // retry when the original message may already have been sent.
             if !chat.notices { fail err }
-            match err {
+            let notice = match err {
                 .Pending => "Even Dot is busy. This request was not sent. Try again in a minute.",
                 .Timeout => "No reply yet. Say “Check Dot replies” or check ChatGPT before repeating your question.",
                 .Uncertain => "Even Dot could not confirm delivery or a reply. Check ChatGPT before repeating your question.",
                 _ => fail err,
             }
+            return Completion { text: move notice }
         },
     }
-    if reply.trim().is_empty() { fail .Provider }
-    link_labels(reply)
+    // Only the opt-in message list retains Markdown. Keep the original
+    // label-only text contract for OpenAI-compatible JSON and SSE clients.
+    let text = if !batch.messages.is_empty() { link_labels(joined(batch.messages)) }
+        else if batch.turn.is_empty() { "No recent Dot question to check." }
+        else { "No new Dot replies yet." }
+    if text.trim().is_empty() { fail .Provider }
+    let extra: Option<DotBatch> = if chat.separate { .Some(move batch) } else { .None }
+    Completion { text: move text, batch: move extra }
 }
 
-priv fn json_completion(result: Result<str, Error>) -> http.Response {
-    let content = match result {
-        .Ok(reply) => std.json.encode(reply),
-        .Err(err) => return reply_error(err),
+priv fn json_completion(result: Result<Completion, Error>) -> http.Response {
+    match result {
+        .Ok(reply) => {
+            let content = std.json.encode(reply.text)
+            let extra = if reply.batch is .Some(batch) { ",\"even_dot\":${std.json.encode(batch)}" } else { "" }
+            api_json(200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":$content}}]$extra}")
+        },
+        .Err(err) => reply_error(err),
     }
-    api_json(200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":$content}}]}")
 }

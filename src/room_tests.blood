@@ -26,6 +26,16 @@ test "primary selection, profile, verified members, and persisted room binding" 
             assert (try verified_room(s, id, "", room)).is_err()
         }
         let dot = verified_room(s, id, "", ROOM_JSON)?
+        assert dot.name.is_empty() && agent_name(DETAILS_JSON)?.is_empty()
+        assert agent_name(r#"{"display_name":"Mira","name":"ignored"}"#)? == "Mira"
+        assert agent_name(r#"{"name":"Nova 🌙"}"#)? == "Nova 🌙"
+        assert agent_name(r#"{"profile":{"display_name":"Atlas"}}"#)? == "Atlas"
+        assert agent_name(r#"{"name":false}"#)?.is_empty()
+        assert agent_name(r#"{"name":"Alice\nAnother"}"#)?.is_empty()
+        let owner = ROOM_JSON.replace("\"me\"", "\"me\",\"name\":\"Owner\"")
+        assert verified_room(s, id, "", owner)?.name.is_empty()
+        let named = verified_room(s, id, "", owner.replace("\"bot\"", "\"bot\",\"display_name\":\"Skye\""))?
+        assert named.name == "Skye" && binding(named, id) == binding(dot, id)
         assert binding(dot, id) == "59e45a08d354d004f04e3a596ef80cc50bfea52e0be45b73fb690b9f8655fc2f"
         assert verified_room(s, id, "", ROOM_JSON.replace("\"me\"", "\"alias\""))?.own == "alias"
         assert escape("id/a?b=x y") == "id%2Fa%3Fb%3Dx%20y"
@@ -113,5 +123,5 @@ priv fn test_dot() -> Dot {
 
 priv fn answer(window: Window) -> str needs { Crypto } fails { Error } {
     let shown: Vec<Shown> = []
-    unseen_text(window, mut shown)?
+    joined(unseen_messages(window, mut shown)?)
 }

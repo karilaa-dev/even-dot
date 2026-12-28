@@ -14,7 +14,7 @@ test "fallback poll completes one turn and clears its reservation" {
             let accepted: Option<Sent> = .None
             let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
             let start = std.sys.Clock.now()
-            assert ask(client, dot, dir, "hello", mut accepted)?.text == "hi"
+            assert joined(ask(client, dot, dir, "hello", mut accepted)?.messages) == "hi"
             assert std.sys.Clock.now() - start == POLL_INTERVAL
         }
         assert !std.sys.Fs.exists(temp.join("pending")?)?
@@ -64,7 +64,7 @@ test "unknown sends, mismatched acknowledgements and timeouts block immediate re
                     value.page = ANSWER_JSON
                 }
                 std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
-                assert ask(restarted, next, dir, "hello", mut accepted)?.text == "hi"
+                assert joined(ask(restarted, next, dir, "hello", mut accepted)?.messages) == "hi"
                 assert (Shared.with_mutex(state) { mut value => value.sends }) == 2
                 assert !std.sys.Fs.exists(path)?
             }
@@ -91,7 +91,7 @@ test "only an explicit 401 retries a send and the retry keeps both identifiers" 
                 let first = calls[3]
                 assert first.url == "$API/messaging/rooms/dm/messages" && !first.body.is_empty()
                 if status == 401 {
-                    assert result?.text == "hi"
+                    assert joined(result?.messages) == "hi"
                     assert calls.len() == 7 && calls[4].url == SESSION_URL
                     assert calls[5].url == first.url && calls[5].body == first.body
                     assert !std.sys.Fs.exists(temp.join("pending")?)?
@@ -153,7 +153,8 @@ test "send once and return all replies already available without a second poll" 
             let dot = connect(client, std.sys.Clock.now() + 10 * SECOND)?
             let start = std.sys.Clock.now()
             let reply = ask(client, dot, temp.path(), "hello", mut accepted)?
-            assert reply.text == "one\n\ntwo"
+            assert joined(reply.messages) == "one\n\ntwo"
+            assert reply.messages.len() == 2 && reply.messages[1].index == 1
             assert std.sys.Clock.now() == start
             assert (Shared.with_mutex(f) { mut value => (value.sends, value.reads) }) == (1, 1)
             assert !std.sys.Fs.exists(temp.join("pending")?)?

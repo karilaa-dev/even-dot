@@ -146,6 +146,8 @@ test "cancel, pair, rotate, reconnect and reject a changed room without affectin
             let issued = json_route(state, client, form)
             assert issued.status == 200 && response_text(issued).contains("id=\"token\"")
             let pairing = response_text(issued)
+            assert pairing.contains("Glassly · Even Dot") && pairing.contains("Glassly transcription source")
+            assert pairing.contains("Hey Dot") && pairing.contains("Connect &amp; listen")
             assert pairing.contains("Faceclaw") && pairing.contains("On-phone") && pairing.contains("OpenAI-compatible")
             assert pairing.contains("value=\"https://dot.test/v1\"") && pairing.contains("value=\"openclaw\"")
             assert pairing.contains("OpenAI (Whisper)") && pairing.contains("Discover models → ChatGPT Dot")

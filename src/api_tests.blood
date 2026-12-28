@@ -10,9 +10,10 @@ priv fn api_probe(request: Request) -> http.Response needs { Crypto } {
     match even_api(request, token_hash("sample")) {
         .Respond(response) => response,
         .Chat(chat) => {
-            let result: Result<str, Error> = if chat.text == "new" { .Ok("See [answer](https://example.org/results?id=123).") }
+            let message = DotMessage { index: 0, text: "See [answer](https://example.org/results?id=123)." }
+            let result: Result<DotBatch, Error> = if chat.text == "new" { .Ok(DotBatch { messages: [move message] }) }
                 else { .Err(.Invalid) }
-            json_completion(try visible_reply(chat, result))
+            json_completion(try visible_reply(chat, move result))
         },
     }
 }
@@ -74,6 +75,24 @@ test "Even routes, authentication, agent, size, and last user message" {
         req.headers.push(("X-OpenClaw-Agent-Id", "main"))
         assert api_probe(req).status == 400
         req.headers = [("Authorization", "Bearer sample"), ("x-openclaw-agent-id", "other")]
+        assert api_probe(req).status == 400
+        let auth = ("Authorization", "Bearer sample")
+        let format = ("X-Even-Dot-Format", "messages")
+        let handle = ("X-Even-Dot-Turn", std.text.repeat("a", 64))
+        req.headers = [auth.clone(), format.clone(), format.clone()]
+        assert api_probe(req).status == 400
+        req.headers = [auth.clone(), format.clone()]
+        req.body = QUESTION.replace("\"model\":", "\"stream\":true,\"model\":")
+        assert api_probe(req).status == 400
+        req.body = QUESTION
+        req.headers = [auth.clone(), format.clone(), handle.clone()]
+        assert api_probe(req).status == 400
+        req.body = QUESTION.replace("new", "Check Dot replies")
+        req.headers = [auth.clone(), handle.clone()]
+        assert api_probe(req).status == 400
+        req.headers = [auth.clone(), format.clone(), handle.clone(), handle.clone()]
+        assert api_probe(req).status == 400
+        req.headers = [auth.clone(), format.clone(), ("x-even-dot-turn", "")]
         assert api_probe(req).status == 400
         assert reply_error(.Timeout).status == 504
         assert reply_error(.Uncertain).status == 502
