@@ -320,3 +320,26 @@ test("pause clears timed activity, reconnect erases old frames and disconnect st
   lens.disconnect()
   expect(vi.getTimerCount()).toBe(0)
 })
+
+test("back navigation while awaiting or reading reaches the beginning without replaying history on arrival", () => {
+  const lens = lenses()
+  const history = Array.from({length: 8}, (_, id) => ({
+    id, question: "Ask " + id, messages: [{index: 0, text: "Reply " + id}],
+  }))
+  lens.show("asking", "Follow-up", 0, history)
+  elapse(250)
+  expect(lens.read()).toContain("Ask 7")
+  expect(lens.read()).toContain("Follow-up")
+  expect(lens.read()).not.toContain("Ask 0")
+  lens.back()
+  elapse(250)
+  expect(lens.read()).toContain("Ask 6")
+  lens.replies({history, question: "Follow-up", messages: [{index: 0, text: "Latest"}]}, 0, true)
+  elapse(250)
+  expect(lens.read()).toContain("Ask 7")
+  expect(lens.read()).toContain("Latest")
+  for (let i = 0; i < 5; i++) lens.back()
+  elapse(250)
+  expect(lens.read()).toContain("Ask 0")
+  lens.disconnect()
+})

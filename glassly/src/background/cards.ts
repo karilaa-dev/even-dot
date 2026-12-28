@@ -1,12 +1,11 @@
 import type {GlassesCapabilities, RenderElement} from "@glassly/miniapp/background"
 import {pixelArtPng, pixelArtSize, textBoxLines, textProfileFor} from "@glassly/miniapp/display"
-import type {DotMessage, FollowState} from "../shared/channels"
+import type {Exchange, FollowState} from "../shared/channels"
 import {EMOJI_SIZE, icons, imageCount, lensText, LensMeasurer} from "./icons"
-import {paginate, type Section} from "./pages"
+import {chatPages, OUTGOING, paginate, type Conversation, type Section} from "./pages"
 
 export type Status = "listening" | "transcribing" | "asking" | "checking" | "notice" | "error"
-export type Conversation = {question?: string; messages: DotMessage[]}
-export type View = {kind: Status; text: string; context?: DotMessage[]; queued?: number; docked?: boolean} | ({kind: "replies"} & Conversation)
+export type View = {kind: Status; text: string; history?: Exchange[]; queued?: number; docked?: boolean} | ({kind: "replies"} & Conversation)
 interface Reading {
   held?: boolean
   follow?: FollowState
@@ -41,8 +40,8 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
   const images = framed && (!max || Math.min(max.width, max.height) >= EMOJI_SIZE)
     ? display.maxImageElements ?? 0 : 0
   const size = (text: string) => measure.measureText(text)
-  function clip(text: string, limit: number, more = false) {
-    if (!more && size(text) <= limit) return text
+  function clip(text: string, limit: number) {
+    if (size(text) <= limit) return text
     const chars = Array.from(text)
     while (chars.length && size(chars.join("") + "…") > limit) chars.pop()
     return chars.join("").trimEnd() + "…"
@@ -69,33 +68,15 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
     height: framed ? Math.max(row, space - inset * 2) : Math.max(1, box.maxLines - 1) * row,
     // A bordered stock text element also carries two leading spaces per row.
     bytes: profile.maxPayloadBytes - (!framed ? 64 : rich ? 4 : 2 * box.maxLines + 4),
-    maxSections: framed ? 3 : 1,
+    maxSections: framed ? 4 : 1,
     images,
   }
 
-  // Keep the outgoing message at the right edge of the first screen. Reserve
-  // space for its bubble only there, leaving later pages free for long replies.
-  const prompt = kind === "asking" ? view.text : kind === "replies" ? view.question : ""
-  const question = framed && prompt ? paginate([{index: -1, text: prompt}], {
-    ...layout, images: Math.max(0, images - 1), width: Math.min(layout.width, Math.floor(width * .75)),
-  }) : []
-  const lines = question[0]?.sections[0]?.rows ?? []
-  const maxRows = Math.min(kind === "asking" ? 3 : 2, Math.max(1, Math.floor((space - 4 * inset - gap) / row) - 1))
-  const outgoing = lines.slice(0, maxRows).map(r => r.text)
-  if (outgoing.length && (lines.length > maxRows || question.length > 1)) {
-    const n = outgoing.length - 1
-    outgoing[n] = clip(outgoing[n], Math.floor(width * .75), true)
-  }
-  const reserved = outgoing.length ? outgoing.length * row + 2 * inset + gap : 0
-  const firstImages = images - imageCount(outgoing.join(""))
-  const available = Math.max(row, layout.height - reserved)
-  const messages = kind === "replies" ? view.messages : [{index: -2, text: view.text}]
   const room = chat || !framed ? layout.height : docked ? row : voice ? row * (rich ? 3 : 2) : Math.max(row, height - 114)
-  const pages = paginate(messages, {...layout, firstHeight: chat ? available : room, height: room,
-    firstImages: chat ? firstImages : images}, kind === "transcribing")
-  if (busy) pages.length = 1
-  const context = framed && busy && view.context?.length ?
-    paginate(view.context.slice(-2), {...layout, images: firstImages, height: available, maxSections: 2}).at(-1)?.sections ?? [] : []
+  const pages = kind === "replies" || kind === "asking"
+    ? chatPages(kind === "replies" ? view : {history: view.history, question: view.text, messages: []},
+        layout, Math.floor(width * .75), profile.id)
+    : paginate([{index: -2, text: view.text}], {...layout, height: room}, kind === "transcribing")
 
   function draw(index: number, tick = 0, direction = 1, reading: Reading = {}): RenderElement[] {
     const {held, follow = "off", responding, feedback} = reading
@@ -108,14 +89,14 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
     const count = pages.length > 1 ? (index + 1) + " / " + pages.length : ""
     if (!framed) {
       const body = kind === "listening" ? "Ask your question" : page.text
-      const heading = [title, kind === "replies" ? messages.length + (messages.length === 1 ? " message" : " messages") : status,
+      const author = page.sections[0]?.message === OUTGOING ? "You" : title
+      const heading = [author, kind === "replies" ? view.messages.length + (view.messages.length === 1 ? " message" : " messages") : status,
         count].filter(Boolean).join("   ")
       return [{id: "dot", type: "text", box: {x: 0, y: 0, w: width, h: height}, text: heading + "\n" + body}]
     }
 
     const elements: RenderElement[] = []
-    const emojiCount = (chat && !index ? images - firstImages : 0) +
-      imageCount(busy ? context.map(s => s.text).join("") : page.text)
+    const emojiCount = imageCount(page.text)
     let imageSlots = (display.maxImageElements ?? 0) - emojiCount
     function put(el: RenderElement, plane = depth, dy = 18, ms = 225) {
       if (display?.depth) el.depth = plane
@@ -202,7 +183,9 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
 
     const right = width - edge
     const header = 6
-    const showChatIcon = imageSlots > (kind === "replies" && !index && outgoing.length ? 1 : 0)
+    const receipt = kind === "replies" && page.sections.some((s, i) =>
+      s.exchange === undefined && s.message === OUTGOING && page.sections[i + 1]?.message >= 0)
+    const showChatIcon = imageSlots > Number(receipt)
     const titleX = showChatIcon ? edge + 28 : edge
     if (rich) {
       rect("frame", 5, 5, width - 10, height - 10, 7, 22, -1, true)
@@ -244,11 +227,11 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
       put({type: "text", id, box, text: words.join("\n"),
         style: {font: "builtin", color: !mine && busy ? 9 : 15, breakMode: "word",
           ...(!rich && {border: 1, radius: 14})}}, depth, direction * 18)
-      if (mine && kind === "replies") receiptY = y + h + 2 * inset + 4
+      if (id === "you" && receipt) receiptY = y + h + 2 * inset + 4
       else if (receiptY !== undefined && y < receiptY + mark.h + 3 && x + w + pad + 6 > receiptX) {
         receiptY = undefined
       }
-      if (section && !busy) {
+      if (section) {
         for (const [r, line] of section.rows.entries()) {
           for (const [i, accent] of line.accents.entries()) {
             if ((rich && elements.length - emojiCount >= budget - 9) || !accent.width) break
@@ -278,12 +261,11 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
       }
       y += h + inset * 2 + gap
     }
-    if (index === 0 && outgoing.length) {
-      for (const s of context) bubble("past" + s.message, s.rows.map(r => r.text), false)
-      bubble("you", outgoing, true)
-    }
-    if (kind === "replies") {
-      for (const s of page.sections) bubble("m" + s.message + "p" + s.part, s.rows.map(r => r.text), false, s)
+    for (const s of page.sections) {
+      const mine = s.message === OUTGOING
+      const prefix = s.exchange === undefined ? "" : "t" + s.exchange + "-"
+      const id = prefix + (mine ? "you" : "m" + s.message + "p" + s.part)
+      bubble(id, s.rows.map(r => r.text), mine, mine ? undefined : s)
     }
     if (receiptY !== undefined && receiptY + mark.h < height - 41) icon("sent", receiptX, receiptY, depth)
     const action = held ? "Tap to resume" : more ? "Tap to hold" : "Tap to dismiss"
@@ -328,7 +310,7 @@ export function withCapture(caps: GlassesCapabilities, chat: RenderElement[], po
   const top = Math.max(42, row + 4)
   const availableImages = (display.maxImageElements ?? 0) - images
   const head = chat.filter(el => el.id === "frame" || el.id === "agent" || el.id === "icon-chat" || el.id === "status")
-  const bubbles = chat.filter(el => el.type === "text" && /^(you|past[0-9]+|m[0-9]+p[0-9]+)$/.test(el.id ?? ""))
+  const bubbles = chat.filter(el => el.type === "text" && /^(?:t-?\d+-)?(?:you|m\d+p\d+)$/.test(el.id ?? ""))
   const group: RenderElement[][] = []
   let left = ceiling - top - 6
   let slots = free - head.filter(el => el.type !== "image").length

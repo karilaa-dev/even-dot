@@ -59,7 +59,7 @@ function Actions({state}: {state: State}) {
         <i className="glyph reload" aria-hidden="true"/>
         {state.follow === "checking" ? "Checking…" : state.follow === "retrying" ? "Retrying…" : "Check replies"}
       </button>
-      {state.messages.length > 0 && state.hasDisplay && !state.away && (
+      {(state.messages.length > 0 || state.awaiting) && state.hasDisplay && !state.away && (
         <button className="quiet" disabled={disabled} onClick={() => glassly.send("show", {id: state.id})}>
           <i className="glyph glasses" aria-hidden="true"/>
           Show on glasses

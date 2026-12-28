@@ -3,7 +3,7 @@
 Talk to your existing ChatGPT Dot from Even Realities G2 glasses.
 Your agent keeps its conversation, memory and tools in ChatGPT.
 
-**[Download Even Dot 1.2.1 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.1/dev.karilaa.evendot-1.2.1.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
+**[Download Even Dot 1.2.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.2/dev.karilaa.evendot-1.2.2.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
 
 This repository contains two components.
 
@@ -128,7 +128,7 @@ unencrypted. To replace credentials, stop the container, repeat setup and start 
 
 ## Dot replies and recovery
 
-Even Dot for Glassly 1.2.1 sends questions and reads replies separately.
+Since version 1.2.1, Even Dot for Glassly sends questions and reads replies separately.
 Once ChatGPT acknowledges a message, you can send another while the agent
 is responding. The miniapp checks for answers and edits for ten minutes
 after the last send. It shows messages in arrival order. Say **“Check Dot

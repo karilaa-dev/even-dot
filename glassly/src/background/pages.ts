@@ -1,5 +1,5 @@
 import {normalizeDisplayText, TextMeasurer, TextWrapper} from "@glassly/miniapp/display"
-import type {DotMessage, Run} from "../shared/channels"
+import type {DotMessage, Exchange, Run} from "../shared/channels"
 import {imageCount, lensText} from "./icons"
 
 interface Accent {
@@ -10,6 +10,8 @@ interface Accent {
 }
 
 export interface Section {
+  // Reply indexes can restart with each new bridge conversation.
+  exchange?: number
   message: number
   part: number
   text: string
@@ -145,6 +147,63 @@ export function paginate(messages: DotMessage[], layout: Layout, tail = false): 
     }
   }
   return pages.length ? pages : [{sections: [], text: ""}]
+}
+
+// The bridge only assigns non-negative indexes to agent replies.
+export const OUTGOING = -1
+
+export interface Conversation {
+  history?: Exchange[]
+  question?: string
+  messages: DotMessage[]
+}
+
+// Reuse wrapped bubbles when another answer arrives. Edits replace the
+// messages array. Clearing the session releases the exchange keys.
+const wrapped = new WeakMap<Exchange, {layout: string; messages: DotMessage[]; sections: Section[]}>()
+
+// The active answer reads forward from its first line. Fill the space
+// above it backwards so a page break never strands a short follow-up.
+export function chatPages({history = [], question, messages}: Conversation, layout: Layout, questionWidth: number, profile: string) {
+  const prompt = {...layout, width: Math.min(layout.width, questionWidth)}
+  const sections = (text: string) => text ?
+    paginate([{index: OUTGOING, text}], prompt).flatMap(page => page.sections) : []
+  const current = sections(question ?? "")
+  const last = current.at(-1)
+  const height = layout.height - (last ? last.rows.length * layout.row + layout.gap : 0)
+  const images = layout.images - imageCount(last?.text ?? "")
+  const reserve = height >= layout.row && (images > 0 || !layout.images) && layout.maxSections > 1
+  const replies = paginate(messages, reserve ? {...layout, firstHeight: height, firstImages: images,
+    maxSections: last ? layout.maxSections - 1 : layout.maxSections} : layout)
+  const earlier: Page[] = []
+  let page = replies[0]
+  function prepend(section: Section) {
+    const rows = page.sections.reduce((n, s) => n + s.rows.length, section.rows.length)
+    const text = section.text + (page.text ? "\n\n" + page.text : "")
+    if (page.sections.length >= layout.maxSections ||
+        rows * layout.row + page.sections.length * layout.gap > layout.height ||
+        imageCount(text) > layout.images || layout.measure.getByteSize(text) > layout.bytes) {
+      page = {sections: [section], text: section.text}
+      earlier.push(page)
+    } else {
+      page.sections.unshift(section)
+      page.text = text
+    }
+  }
+  for (const section of current.reverse()) prepend(section)
+  const key = [profile, layout.width, layout.height, layout.row, layout.images, layout.bytes, prompt.width].join("/")
+  for (let i = history.length - 1; i >= 0; i--) {
+    const item = history[i]
+    let cached = wrapped.get(item)
+    if (cached?.layout !== key || cached.messages !== item.messages) {
+      const answers = paginate(item.messages, layout).flatMap(p => p.sections)
+      const bubbles = [...sections(item.question), ...answers].reverse().map(s => ({...s, exchange: item.id}))
+      cached = {layout: key, messages: item.messages, sections: bubbles}
+      wrapped.set(item, cached)
+    }
+    for (const section of cached.sections) prepend(section)
+  }
+  return earlier.reverse().concat(replies)
 }
 
 export function readingTime(page: Page) {

@@ -9,7 +9,7 @@ the right and each reply in its own bubble on the left.
 ## Install and connect
 
 1. Use Glassly 0.5.9 or later with miniapp support.
-   [Download Even Dot 1.2.1 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.1/dev.karilaa.evendot-1.2.1.gls)
+   [Download Even Dot 1.2.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.2/dev.karilaa.evendot-1.2.2.gls)
    and save the `.gls` file on your phone. You can also
    [build it locally](#build-and-test).
 2. In the Glassly phone app, open the **main Settings screen**. If **Miniapp
@@ -155,14 +155,17 @@ opens just the microphone. See
   The installer includes the artwork and its license notices.
 - Short replies share the screen. A new long reply opens at its first line
   and advances automatically. Tap to hold or resume. Swipe up or down to
-  review pages. Tap on the last page to dismiss. **Show on glasses** replays
-  the latest exchange.
+  review the whole session, including earlier questions and answers. Tap on
+  the last page to dismiss. **Show on glasses** reopens the conversation
+  at the latest message.
 - The glasses show link names without brackets. The main chat underlines
   links when the display has room. Tap an underlined name on the
   phone to open it. A bare web address uses the host as its label. Read
   interactive cards and approvals in ChatGPT.
-- The phone keeps the latest exchange and up to five earlier exchanges
-  in memory. **Settings → Clear chat on this phone** clears the local
+- The app keeps the whole conversation in memory until you clear the chat,
+  change bridges or end the miniapp session. Dismissing the popup or closing
+  the phone page keeps the session active.
+  **Settings → Clear chat on this phone** clears the local
   conversation. **Disconnect this phone → Forget bridge** also removes the
   saved connection. Neither changes your ChatGPT conversation.
 
@@ -208,7 +211,7 @@ bun test
 bun run pack
 ```
 
-The Glassly CLI writes `build/dev.karilaa.evendot-1.2.1.gls`. Packing
+The Glassly CLI writes `build/dev.karilaa.evendot-1.2.2.gls`. Packing
 builds a production bundle locally. It does not publish a release.
 The automated tests use synthetic data and no live account.
 

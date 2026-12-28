@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/@glassly/miniapp-cli/schema/miniapp.schema.json",
   "packageName": "dev.karilaa.evendot",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "name": "Even Dot",
   "description": "Ask your ChatGPT Dot by voice through a private even-dot bridge. Choose a wake phrase and read replies on your glasses or phone.",
   "tagline": "Say a phrase to talk to your Dot",

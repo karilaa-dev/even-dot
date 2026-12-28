@@ -78,7 +78,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   function preview(text: string | null) {
     live = text
     if (text === null) {
-      if (unread !== undefined) display.replies({question, messages}, unread)
+      if (unread !== undefined) display.replies({history, question, messages}, unread)
       else if (error) display.show("error", error)
       else if (notice && !messages.length) display.show("notice", notice, 5500)
       else display.cancelCapture()
@@ -138,6 +138,20 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     display.responding(false)
   }
 
+  // An edit may arrive in a read that started before a subsequent send.
+  // Update the original bubble wherever it now sits in this session.
+  function applyEdits(batch: Batch) {
+    const start = feedStart
+    if (start === undefined || !batch.turn || !batch.messages.length) return batch
+    const fresh = batch.messages.filter(message => {
+      const owner = history.find(h => h.id >= start && h.messages.some(m => m.index === message.index))
+      if (!owner) return true
+      owner.messages = mergeMessages(owner.messages, {...batch, messages: [message]})
+      return false
+    })
+    return {...batch, messages: fresh}
+  }
+
   function receive(batch: Batch, automatic: boolean) {
     if (batch.turn) turn = batch.turn
     if (connection && batch.name && !automatic) {
@@ -150,18 +164,9 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       if (batch.delivery === "accepted" || feedStart === undefined) feedStart = id
       return
     }
-    const start = feedStart
-    if (start !== undefined && batch.turn && batch.messages.length) {
-      // An edit keeps its stable index even after a newer question. Apply
-      // it in place instead of duplicating it in the newest exchange.
-      const fresh = batch.messages.filter(message => {
-        const owner = history.find(h => h.id >= start && h.messages.some(m => m.index === message.index))
-        if (!owner) return true
-        owner.messages = mergeMessages(owner.messages, {...batch, messages: [message]})
-        return false
-      })
-      if (!fresh.length) return
-      batch = {...batch, messages: fresh}
+    if (batch.messages.length) {
+      batch = applyEdits(batch)
+      if (!batch.messages.length) return display.refresh()
     }
     if (batch.messages.length && awaiting) endActivity()
     const prior = new Set(messages.map(message => message.index))
@@ -170,7 +175,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     const first = (batch.messages.find(message => !prior.has(message.index)) ?? batch.messages[0])?.index
     if (first !== undefined) {
       if (session.paused) unread ??= first
-      else display.replies({question, messages}, first, automatic, capturing())
+      else display.replies({history, question, messages}, first, automatic, capturing())
     } else if (!automatic && !capturing() && !awaiting) {
       if (messages.length) display.checked(!!batch.turn)
       else display.show("notice", notice, 5500)
@@ -209,7 +214,10 @@ export function startEvenDot(session: MiniappSession<Channels>) {
 
   function showQueue() {
     const last = queue.at(-1)
-    if (last && !capturing()) display.show("asking", last.text, 0, messages, queue.length)
+    if (!last || capturing()) return
+    const prior = [...history, {id, question, messages}]
+    for (const item of queue.slice(0, -1)) prior.push({id: -item.id, question: item.text, messages: []})
+    display.show("asking", last.text, 0, prior, queue.length)
   }
 
   function submit(text: string) {
@@ -241,11 +249,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       endActivity()
       // Only the new question and an opaque continuation handle go over
       // the wire. Keep the conversation itself local to the phone.
-      if (messages.length || question) {
-        history.push({id, question, messages})
-        while (history.length > 5 || history.reduce((n, h) =>
-          n + h.question.length + h.messages.reduce((total, m) => total + m.text.length, 0), 0) > 24000) history.shift()
-      }
+      if (messages.length || question) history.push({id, question, messages})
       id++
       turn = undefined
       watchUntil = 0
@@ -255,8 +259,8 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     publish()
     try {
       if (check && awaiting) display.cancelCapture()
-      else if (check && messages.length) display.check({question, messages})
-      else display.show(phase, check ? "Looking for new messages…" : text, 0, history.at(-1)?.messages)
+      else if (check && messages.length) display.check({history, question, messages})
+      else display.show(phase, check ? "Looking for new messages…" : text, 0, history)
       const inFlight = pending && await pending
       if (closed) return
       // A scoped read that began just before a new question may already
@@ -264,7 +268,9 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       if (!check && inFlight?.messages.length) {
         const previous = history.find(item => item.id === previousId)
         if (previous) {
-          previous.messages = mergeMessages(previous.messages, inFlight)
+          const update = applyEdits(inFlight)
+          previous.messages = mergeMessages(previous.messages, update)
+          display.refresh()
           publish()
         }
       }
@@ -364,8 +370,8 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     queue.splice(index, 1)
     if (!queue.length) {
       queuePaused = false
-      if (!capturing() && phase === "asking") display.show("asking", question, 0, history.at(-1)?.messages)
-      else if (!capturing() && phase === "checking") display.check({question, messages})
+      if (!capturing() && phase === "asking") display.show("asking", question, 0, history)
+      else if (!capturing() && phase === "checking") display.check({history, question, messages})
     } else showQueue()
     publish()
   })
@@ -406,9 +412,12 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   function exchange(requested = id) {
     return requested === id ? {question, messages} : history.find(h => h.id === requested)
   }
-  session.ui.on("show", ({id}) => {
-    const replay = exchange(id)
-    if (phase === "idle" && !capturing() && replay?.messages.length) display.replies(replay)
+  session.ui.on("show", ({id: requested}) => {
+    const replay = exchange(requested)
+    if (phase !== "idle" || capturing() || !replay) return
+    const prior = requested === undefined || requested === id ? history : history.filter(h => h.id < requested)
+    if (replay.messages.length) display.replies({...replay, history: prior}, replay.messages.at(-1)?.index)
+    else if (awaiting && replay.question) display.show("asking", replay.question, 0, prior)
   })
   session.ui.on("link", ({id, index, part}) => {
     const target = exchange(id)?.messages.find(m => m.index === index)?.runs?.[part]
@@ -454,7 +463,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     startVoice()
     following?.resume()
     if (unread !== undefined) {
-      display.replies({question, messages}, unread)
+      display.replies({history, question, messages}, unread)
       unread = undefined
     }
     publish()

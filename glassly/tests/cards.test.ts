@@ -241,3 +241,34 @@ for (const cfw of [true, false]) {
     expect(processScene(combined, caps.display, textProfileFor(caps)).dropped).toEqual([])
   })
 }
+
+for (const cfw of [true, false]) {
+  test("session bubbles preserve both sides and repeated reply indexes, cfw=" + cfw, () => {
+    const caps = g2(cfw)
+    const history = [{id: 7, question: "First?", messages: [{index: 0, text: "First answer."}]}]
+    const current = {question: "Next?", messages: [{index: 0, text: "Next answer."}]}
+    const chat = cards(caps, {kind: "replies", history, ...current})
+    expect(chat.pages).toHaveLength(1)
+    const frame = chat.draw(0)
+    const bubbles = frame.flatMap(el => el.type === "text" && /^(t7-)?(you|m0p0)$/.test(el.id ?? "") ? [el] : [])
+    expect(bubbles.map(b => b.text.trim())).toEqual(["First?", "First answer.", "Next?", "Next answer."])
+    expect(bubbles[0].box.x).toBeGreaterThan(bubbles[1].box.x)
+    expect(bubbles[2].box.x).toBeGreaterThan(bubbles[3].box.x)
+    expect(new Set(frame.map(e => e.id)).size).toBe(frame.length)
+    expect(processScene(frame, caps.display, textProfileFor(caps)).dropped).toBeEmpty()
+  })
+
+  test("session pages fill from the newest end and retain every message, cfw=" + cfw, () => {
+    const caps = g2(cfw)
+    const history = Array.from({length: 8}, (_, id) => ({id, question: "Question " + id, messages: []}))
+    const deck = cards(caps, {kind: "asking", history, text: "Question 8"})
+    expect(deck.pages.flatMap(p => p.sections.map(s => s.text))).toEqual(
+      Array.from({length: 9}, (_, i) => "Question " + i))
+    expect(deck.pages.at(-1)?.sections.map(s => s.text)).toEqual(["Question 5", "Question 6", "Question 7", "Question 8"])
+    for (const [i] of deck.pages.entries()) {
+      const frame = deck.draw(i)
+      expect(processScene(frame, caps.display, textProfileFor(caps)).dropped).toBeEmpty()
+      expect(frame.some(e => e.id === "icon-sent")).toBeFalse()
+    }
+  })
+}

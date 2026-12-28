@@ -1,7 +1,7 @@
 import {LatestRenderScheduler, type MiniappSession} from "@glassly/miniapp/background"
-import type {DotMessage, FollowState} from "../shared/channels"
-import {cards, withCapture, type Conversation, type Status, type View} from "./cards"
-import {readingTime} from "./pages"
+import type {Exchange, FollowState} from "../shared/channels"
+import {cards, withCapture, type Status, type View} from "./cards"
+import {readingTime, type Conversation} from "./pages"
 import {stripCards, type Strip} from "./strip"
 
 const VISIBLE_MS = 45000
@@ -40,8 +40,8 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
 
   function refresh() {
     if ((!view && !overlay) || exiting || disposed) return
-    const anchor = layout?.pages[index]?.sections[0]
-    reflow(anchor?.message, anchor?.part)
+    const anchor = view?.kind === "asking" && !hasMore() ? undefined : layout?.pages[index]?.sections[0]
+    reflow(anchor?.message, anchor?.part, anchor?.exchange)
     if (view?.kind === "replies") advance()
   }
 
@@ -138,7 +138,7 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
 
   function advance() {
     clearTimeout(timer)
-    if (held || !layout || overlay) return
+    if (held || !layout || overlay || (view?.kind === "asking" && !hasMore())) return
     if (!hasMore()) {
       timer = setTimeout(hide, strip ? 9000 : VISIBLE_MS)
       return
@@ -170,22 +170,23 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     draw()
   }
 
-  function reflow(message?: number, part = 0) {
+  function reflow(message?: number, part = 0, exchange?: number) {
     const caps = session.capabilities
     const deck = (v: View) => caps?.display ? strip?.state ?
       stripCards(caps, strip.state, v, agent()) : cards(caps, v, agent()) : undefined
     layout = view && deck(view)
     popup = overlay && deck(overlay)
-    const page = layout?.pages.findIndex(p => p.sections.some(s => s.message === message && s.part === part))
-    index = Math.max(0, page ?? 0)
+    const page = layout?.pages.findIndex(p => p.sections.some(s =>
+      s.exchange === exchange && s.message === message && s.part === part))
+    index = page !== undefined && page >= 0 ? page : view?.kind === "asking" && layout ? layout.pages.length - 1 : 0
     render()
   }
 
-  function show(kind: Status, text = "", duration = VISIBLE_MS, context?: DotMessage[], queued?: number) {
+  function show(kind: Status, text = "", duration = VISIBLE_MS, history?: Exchange[], queued?: number) {
     if (session.paused) return
     if (!strip) blocked = false
     reset()
-    view = {kind, text, context, queued}
+    view = {kind, text, history, queued}
     reflow()
     if (duration) timer = setTimeout(hide, duration)
   }
@@ -231,7 +232,7 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     held = !!anchor
     started = Date.now()
     view = {kind: "replies", ...chat}
-    reflow(anchor?.message ?? focus, anchor?.part)
+    reflow(anchor?.message ?? focus, anchor?.part, anchor?.exchange)
     advance()
   }
 
@@ -263,7 +264,7 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
     renderer.dispose()
   })
   return {
-    show, replies, capture, cancelCapture, check, checked, clear, dismissPrevious, select, handlesInput,
+    show, replies, capture, cancelCapture, check, checked, clear, dismissPrevious, select, handlesInput, refresh,
     responding(next: boolean) {
       responding = next
       if (view?.kind === "asking" && !exiting) draw()
