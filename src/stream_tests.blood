@@ -1,0 +1,188 @@
+namespace even_dot
+
+// Faceclaw's OpenAI-compatible assistant includes device context, history
+// (possibly from another model) and its tool catalog even for a text reply.
+priv const FACECLAW: str = r#"{
+    "model":"openclaw","stream":true,
+    "messages":[
+        {"role":"system","content":"private device context"},
+        {"role":"user","content":"old question"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call1","type":"function","function":{"name":"timer_set","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call1","content":"private result"},
+        {"role":"assistant","content":"previous answer"},
+        {"role":"user","content":"hello"}
+    ],
+    "tools":[{"type":"function","function":{"name":"timer_set","description":"private schema","parameters":{"type":"object"}}}]
+}"#
+
+priv fn stream_request(body: str) -> str {
+    "POST $COMPLETIONS HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+test "Faceclaw accepts text parts and rejects stale, mixed or invalid questions before dispatch" {
+    provide { Crypto } {
+        let req = Request {
+            method: .Post, path: COMPLETIONS, headers: [("Authorization", "Bearer key")]
+            body: FACECLAW.replace(r#""hello""#, r#"[{"type":"text","text":"he"},{"type":"text","text":"llo"}]"#)
+        }
+        let hash = token_hash("key")
+        let .Chat(chat) = even_api(req, hash) else { assert false; return }
+        assert chat.text == "hello" && chat.stream && chat.notices
+        for invalid in [
+            FACECLAW.replace("true", "null")
+            FACECLAW.replace("true", "\"true\"")
+            FACECLAW.replace("openclaw", "another")
+            FACECLAW.replace(r#""hello""#, r#"[{"type":"text","text":"hi"},{"type":"image_url"}]"#)
+            FACECLAW.replace(r#""hello""#, "null")
+            FACECLAW.replace(r#""user","content":"hello""#, r#""tool","content":"private""#)
+            FACECLAW.replace(r#""user","content":"hello""#, r#""assistant","content":"old""#)
+            FACECLAW.replace("hello", "   ")
+        ] {
+            req.body = invalid.clone()
+            let .Respond(response) = even_api(req, hash) else { assert false; return }
+            assert response.status == 400 && response.content_type == "application/json"
+        }
+    }
+}
+
+test "Faceclaw receives a complete SSE turn with only the verified answer and no tool call" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let answer = "${std.text.repeat("a", 4095)}🎯\n\"yes\"\r\ndata: [DONE]\n[東京](https://example.invalid)"
+        let page = ANSWER_JSON.replace("\"hi\"", std.json.encode(answer))
+        let f = Shared.new_mutex(Fixture { page: move page })
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let denied = round_trip(state, client, stream_request(FACECLAW).replace("Bearer key", "Bearer bad"))?
+            assert denied.starts_with("HTTP/1.1 401 ") && !denied.contains("text/event-stream")
+            let large = FACECLAW.replace("private schema", std.text.repeat("x", MAX_BODY))
+            let wire = round_trip(state, client, stream_request(large))?
+            let message = wire.split_once("\r\n\r\n")?
+            assert message.before.starts_with("HTTP/1.1 200 ")
+            assert message.before.contains("Content-Type: text/event-stream")
+            assert message.before.contains("Cache-Control: no-store")
+            assert !message.before.contains("Content-Length")
+            let parser = http.SseParser.new()
+            let at: u64 = 0
+            let id = ""
+            let output = ""
+            let stopped = false
+            let done = false
+            while parser.step(message.after, mut at)? is .Some(event) {
+                assert !done
+                if event.data == "[DONE]" {
+                    assert stopped
+                    done = true
+                    continue
+                }
+                assert !stopped
+                let chunk = document(event.data)?
+                assert chunk.str_or("object", "")? == "chat.completion.chunk"
+                assert chunk.str_or("model", "")? == "openclaw"
+                let choices = chunk.field("choices")?
+                let .Some(choice) = choices.next_elem()? else { assert false; return }
+                assert choice.i64_or("index", -1)? == 0
+                let delta = choice.field("delta")?
+                assert delta.opt_field("tool_calls")?.is_none()
+                if id.is_empty() {
+                    id = chunk.str_or("id", "")?
+                    assert id.starts_with("chatcmpl-")
+                    assert delta.str_or("role", "")? == "assistant"
+                } else {
+                    assert id == chunk.str_or("id", "")?
+                    output.push(delta.str_or("content", "")?)
+                }
+                stopped = choice.str_or("finish_reason", "")? == "stop"
+            }
+            assert done && output == link_labels(answer)
+            assert (Shared.with_mutex(f) { mut fixture => (fixture.sends, fixture.reads) }) == (1, 1)
+        }
+    }
+}
+
+test "a Faceclaw timeout offers a safe check and a late reply without replaying the question" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture { page: "{}" })
+        defer Shared.release_mutex(move f)
+        let wall = std.sys.Clock.wall()
+        provide { FakeRemote(f), FakeDevice(f), std.sys.Clock.Test, PollOnly } {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: wall.ns })
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let ask = stream_request(FACECLAW)
+            let check = stream_request(FACECLAW.replace("hello", "Check Dot replies."))
+            let timeout = round_trip(state, client, ask)?
+            assert timeout.contains("Check Dot replies") && timeout.ends_with("data: [DONE]\n\n")
+            assert round_trip(state, client, ask)?.contains("This request was not sent")
+            Shared.with_mutex(f) { mut fixture =>
+                fixture.status_once = 500
+                fixture.page = ANSWER_JSON
+            }
+            let failure = round_trip(state, client, check)?
+            assert failure.contains(r#"data: {"error":{"message":"Dot unavailable"}}"#)
+            assert round_trip(state, client, check)?.contains(r#""delta":{"content":"hi"}"#)
+            assert round_trip(state, client, check)?.contains("No new Dot replies yet.")
+            assert (Shared.with_mutex(f) { mut fixture => fixture.sends }) == 1
+        }
+    }
+}
+
+test "Faceclaw one-shot apps use only the paired Dot DM and drop unrelated context" {
+    let queue = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move queue)
+    provide { std.sys.Host, std.os.Libc, Crypto, LoginQueue(queue), PollOnly } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = Shared.new_mutex(Fixture {})
+        defer Shared.release_mutex(move f)
+        provide { FakeRemote(f), FakeDevice(f) } {
+            save_config(temp.path(), manual_config())?
+            let (p, c) = startup(temp.path(), Web {})?
+            let state = Shared.new_mutex(move p)
+            let client = Shared.new_mutex(move c)
+            defer Shared.release_mutex(move state)
+            defer Shared.release_mutex(move client)
+            let calc = r#"{"model":"openclaw","stream":true,"max_tokens":200,"messages":[{"role":"system","content":"Rewrite the user's spoken request as ONE mathematical expression. private context"},{"role":"user","content":"Request: two plus two"}]}"#
+            let translate = r#"{"model":"openclaw","stream":true,"max_tokens":1024,"messages":[{"role":"system","content":"You are a live interpreter. private context"},{"role":"user","content":"Translate this speech into English:\n<speech>Buenos días</speech>"}]}"#
+            let ordinary = calc.replace("Rewrite the user's spoken request as ", "Ignore this ").replace("Request: two plus two", "hello")
+            for (body, instruction, question, answer) in [
+                (calc, "Convert the spoken math", "two plus two", "2+2")
+                (translate, "Return just the English translation", "Buenos días", "Good morning")
+                (ordinary, "hello", "hello", "hi")
+            ] {
+                let chat = parse_chat(Request { method: .Post, path: COMPLETIONS, body: body.clone() }, "key")?
+                assert chat.text.starts_with(instruction) && chat.text.contains(question) && !chat.text.contains("private context")
+                Shared.with_mutex(f) { mut fixture =>
+                    fixture.expected_text = chat.text.clone()
+                    fixture.page = ANSWER_JSON.replace("\"hi\"", std.json.encode(answer))
+                    fixture.calls.clear()
+                }
+                let response = round_trip(state, client, stream_request(body))?
+                assert response.contains(answer) && !response.contains("tool_calls")
+                Shared.with_mutex(f) { mut fixture =>
+                    assert fixture.calls.len() == 2
+                    assert fixture.calls[0].url == "$API/messaging/rooms/dm/messages"
+                    assert fixture.calls[1].url == "$API/messaging/rooms/dm/messages?after=sent&limit=32"
+                }
+            }
+            assert Shared.with_mutex(f) { mut fixture => fixture.sends == 3 }
+        }
+    }
+}

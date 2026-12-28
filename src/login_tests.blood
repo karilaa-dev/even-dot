@@ -93,60 +93,66 @@ test "cancel, pair, rotate, reconnect and reject a changed room without affectin
             let start = admin_request(.Post, "/login/start")
             let issue = admin_request(.Post, "/login/token")
             let status = admin_request(.Get, "/login/status")
-            assert route(state, client, model_request("")).status == 401
-            assert route(state, client, issue).status == 409
-            assert route(state, client, start).status == 202
-            assert route(state, client, start).status == 409
-            assert route(state, client, admin_request(.Post, "/login/cancel")).status == 204
+            assert json_route(state, client, model_request("")).status == 401
+            assert json_route(state, client, issue).status == 409
+            assert json_route(state, client, start).status == 202
+            assert json_route(state, client, start).status == 409
+            assert json_route(state, client, admin_request(.Post, "/login/cancel")).status == 204
             assert LoginJobs.next()
             run_login(state, client)
             assert std.sys.Fs.list(dir.path())?.is_empty()
 
-            assert route(state, client, start).status == 202
+            assert json_route(state, client, start).status == 202
             assert LoginJobs.next()
             run_login(state, client)
-            let connected = response_text(route(state, client, status))
+            let connected = response_text(json_route(state, client, status))
             assert connected.contains("\"connected\":true")
-            assert route(state, client, model_request("")).status == 401
-            let first = token_from(route(state, client, issue))?
+            assert json_route(state, client, model_request("")).status == 401
+            let first = token_from(json_route(state, client, issue))?
             assert first.len() == 48
-            assert route(state, client, model_request(first)).status == 200
+            assert json_route(state, client, model_request(first)).status == 200
             Shared.with_mutex(state) { mut p =>
                 p.recent = .Some(Receipt { sent: Sent { id: "previous", created: 1 }, expires: std.u64.MAX })
             }
-            let next = token_from(route(state, client, issue))?
+            let next = token_from(json_route(state, client, issue))?
             assert next != first
             assert (Shared.with_mutex(state) { mut p => p.recent.is_none() })
-            assert route(state, client, model_request(first)).status == 401
-            assert route(state, client, model_request(next)).status == 200
+            assert json_route(state, client, model_request(first)).status == 401
+            assert json_route(state, client, model_request(next)).status == 200
             let stored = load_config(dir.path())?.unwrap_or(Config {})
             assert valid_profile(stored.login_dir)
             assert stored.access_token.is_empty() && stored.session_token.is_empty()
             let json = std.sys.Fs.read_text(dir.join("config.json")?)?
-            let report = response_text(route(state, client, status))
+            let report = response_text(json_route(state, client, status))
             for value in [first.clone(), next.clone(), fake_token(2_000_000_000), "ABCD-1234"] {
                 assert !json.contains(value) && !report.contains(value)
             }
             let check = reconnect(dir.path(), stored)?
             assert check.dot.sender == "bot"
             Shared.with_mutex(f) { mut fixture => fixture.room = ROOM_JSON.replace("\"bot\"", "\"different\"") }
-            assert route(state, client, start).status == 202
+            assert json_route(state, client, start).status == 202
             assert LoginJobs.next()
             run_login(state, client)
             assert load_config(dir.path())?.unwrap_or(Config {}).login_dir == stored.login_dir
-            assert response_text(route(state, client, status)).contains(ROOM_ERROR)
+            assert response_text(json_route(state, client, status)).contains(ROOM_ERROR)
             assert std.sys.Fs.list(dir.path())?.len() == 2
-            assert route(state, client, model_request(next)).status == 200
+            assert json_route(state, client, model_request(next)).status == 200
             assert (Shared.with_mutex(f) { mut fixture => fixture.sends }) == 0
 
             let form = admin_request(.Post, "/login/form/token")
             form.headers.push(("Content-Type", "application/x-www-form-urlencoded"))
             let csrf = Shared.with_mutex(state) { mut p => p.csrf.clone() }
             form.body = "csrf=$csrf"
-            let issued = route(state, client, form)
+            let issued = json_route(state, client, form)
             assert issued.status == 200 && response_text(issued).contains("id=\"token\"")
-            assert route(state, client, form).status == 403
-            assert route(state, client, model_request(next)).status == 401
+            let pairing = response_text(issued)
+            assert pairing.contains("Faceclaw") && pairing.contains("On-phone") && pairing.contains("OpenAI-compatible")
+            assert pairing.contains("value=\"https://dot.test/v1\"") && pairing.contains("value=\"openclaw\"")
+            assert pairing.contains("OpenAI (Whisper)") && pairing.contains("Discover models → ChatGPT Dot")
+            assert pairing.contains("value=\"https://dot.test/v1/chat/completions\"")
+            assert !response_text(json_route(state, client, admin_request(.Get, "/login"))).contains("id=\"token\"")
+            assert json_route(state, client, form).status == 403
+            assert json_route(state, client, model_request(next)).status == 401
         }
     }
 }

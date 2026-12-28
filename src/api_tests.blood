@@ -7,11 +7,13 @@ priv fn response_text(r: http.Response) -> str {
 }
 
 priv fn api_probe(request: Request) -> http.Response needs { Crypto } {
-    protected_api(request, token_hash("sample")) { =>
-        even_api(request, false) { text =>
-            if text == "new" { .Ok("See [answer](https://example.org/results?id=123).") }
-            else { .Err(Error.Invalid) }
-        }
+    match even_api(request, token_hash("sample")) {
+        .Respond(response) => response,
+        .Chat(chat) => {
+            let result: Result<str, Error> = if chat.text == "new" { .Ok("See [answer](https://example.org/results?id=123).") }
+                else { .Err(.Invalid) }
+            json_completion(try visible_reply(chat, result))
+        },
     }
 }
 
@@ -29,7 +31,14 @@ test "Even routes, authentication, agent, size, and last user message" {
         req.headers = [("Authorization", "bEaReR sample")]
         let models = api_probe(req)
         assert models.status == 200 && models.content_type == "application/json"
-        assert response_text(models) == r#"{"data":[{"id":"openclaw"}],"object":"list"}"#
+        let catalog = response_text(models)
+        let rows = document(catalog)?.field("data")?
+        let .Some(model) = rows.next_elem()? else { assert false; return }
+        assert model.str_or("id", "")? == "openclaw"
+        let spec = model.field("model_spec")?
+        assert spec.str_or("name", "")? == "ChatGPT Dot"
+        assert !spec.field("capabilities")?.bool_or("supportsFunctionCalling", true)?
+        assert rows.next_elem()?.is_none()
         assert models.header("Cache-Control") == .Some("no-store")
         assert models.header("Link").is_some()
         req.method = .Post
@@ -40,13 +49,15 @@ test "Even routes, authentication, agent, size, and last user message" {
         req.method = .Get
         assert api_probe(req).status == 405
         req.method = .Post
-        req.body = std.text.repeat(" ", MAX_BODY + 1)
+        req.body = std.text.repeat(" ", MAX_CHAT_BODY + 1)
+        assert api_probe(req).status == 413
+        req.body = QUESTION.replace("new", std.text.repeat("x", MAX_BODY + 1))
         assert api_probe(req).status == 413
         for bad in [
             "$QUESTION{}"
             QUESTION.replace("openclaw", "other")
             QUESTION.replace("new", " ")
-            QUESTION.replace("\"model\":", "\"stream\":true,\"model\":")
+            QUESTION.replace("\"model\":", "\"stream\":1,\"model\":")
             QUESTION.replace("\"new\"", "[]")
             QUESTION.replace("user", "assistant")
             "{}"

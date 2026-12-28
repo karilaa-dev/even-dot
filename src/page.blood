@@ -34,7 +34,7 @@ form{margin:0}
 .row input{width:100%;user-select:all}
 #token{font-size:13px;overflow-wrap:anywhere;user-select:all}
 p.helper{font-size:14px;margin:0 0 16px}
-details{margin-top:18px}
+details{margin:18px 0}
 summary{cursor:pointer;color:var(--green);font-weight:600}
 summary:focus-visible,button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #35a671;outline-offset:3px}
 </style>"#
@@ -78,18 +78,26 @@ priv fn setup_page(p: Portal, key: str = "") -> str {
         out.push(action_form("start", "Sign in with ChatGPT", p.csrf))
         out.push("<aside>This personal bridge uses Codex device sign-in. The session can access more than your Dot. Only continue on a server you trust.</aside>")
     } else {
-        out.push("<p>For the Even Dot app, enter the URL below and your connection token on your phone.</p>")
-        out.push("<p>For Even AI’s built-in Custom agent, enter this URL and the same token in Settings → Agent configuration.</p>")
+        let host = html.escape_attr(p.web.host)
+        out.push("<p>In Faceclaw, open <strong>Settings → Assistant</strong>. Choose <strong>On-phone</strong> for Assistant backend and <strong>OpenAI-compatible</strong> for Assistant model.</p>")
+        out.push("<label for=\"root\">Compatible API URL</label>")
+        out.push("<div class=\"row\"><input id=\"root\" readonly value=\"https://$host/v1\"></div>")
+        out.push("<label for=\"model\">Compatible model ID</label>")
+        out.push("<div class=\"row\"><input id=\"model\" readonly value=\"openclaw\"></div>")
+        out.push("<p class=\"helper\">Use your connection token as the <strong>Compatible API key</strong>. Select <strong>Discover models → ChatGPT Dot</strong> to verify the connection. The ID identifies your existing Dot. Your questions go to its private conversation.</p>")
+        out.push("<details><summary>Voice input in Faceclaw</summary><p>For OpenAI transcription, enter your OpenAI API key under <strong>Settings → API Keys → OpenAI key</strong>. Select <strong>Settings → Voice → Transcription Provider → OpenAI (Whisper)</strong>.</p>")
+        out.push("<p>Faceclaw sends audio directly to OpenAI. Keep the bridge connection token in Assistant settings. This bridge accepts text only.</p></details>")
+        out.push("<details><summary>Even AI Custom agent</summary><p>In Settings → Agent configuration, enter a name, this full URL and your connection token.</p>")
         out.push("<label for=\"endpoint\">Chat Completions URL</label>")
-        out.push("<div class=\"row\"><input id=\"endpoint\" readonly value=\"https://${html.escape_attr(p.web.host)}$COMPLETIONS\"></div>")
+        out.push("<div class=\"row\"><input id=\"endpoint\" readonly value=\"https://$host$COMPLETIONS\"></div></details>")
         if !key.is_empty() {
-            out.push("<label for=\"token\">Even connection token</label>")
+            out.push("<label for=\"token\">Connection token</label>")
             out.push("<div class=\"row\"><input id=\"token\" readonly autocomplete=\"off\" value=\"${html.escape_attr(key)}\"></div>")
-            out.push("<p class=\"helper\">Select and copy the token now. It’s shown only once. Pairing checks your connection without sending a message.</p>")
+            out.push("<p class=\"helper\">Copy this token now. It’s shown only once.</p>")
             out.push("<a class=\"action\" href=\"/login\">Done</a>")
         } else {
             if s.paired {
-                out.push("<details><summary>Replace connection token</summary><p>Replacing this token disconnects every client using it. You’ll need to update Even App.</p>")
+                out.push("<details><summary>Replace connection token</summary><p>Replacing this token disconnects every client using it. Update the key on each phone.</p>")
                 out.push(action_form("token", "Confirm replacement", p.csrf))
                 out.push("</details>")
             } else {

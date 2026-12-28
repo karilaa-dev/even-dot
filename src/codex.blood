@@ -1,7 +1,7 @@
 namespace even_dot
 
 priv const DEVICE_URL: str = "https://auth.openai.com/codex/device"
-priv const INIT: str = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"even_dot","title":"even-dot","version":"1.0.0"}}}"#
+priv const INIT: str = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"even_dot","title":"even-dot","version":"2.0.0"}}}"#
 priv const READY: str = r#"{"method":"initialized","params":{}}"#
 priv const START: str = r#"{"id":2,"method":"account/login/start","params":{"type":"chatgptDeviceCode"}}"#
 

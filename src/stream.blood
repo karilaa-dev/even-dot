@@ -1,0 +1,52 @@
+namespace even_dot
+
+// One completion ID for the whole stream, independent of ChatGPT account,
+// room and message IDs. Dot delivers whole replies, not partial tokens.
+priv fn chat_chunk(prefix: str, delta: str, finish: str = "null") -> str {
+    "${prefix}\"delta\":$delta,\"finish_reason\":$finish}]}\n\n"
+}
+
+priv fn stream_completion(socket: std.os.Fd, state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, chat: Chat,
+                          id: std.Uuid, deadline: u64)
+    needs { std.sys.Net, std.os.Libc, Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto }
+    fails { Rejected } {
+    let prefix = "data: {\"id\":\"chatcmpl-${id.text()}\",\"object\":\"chat.completion.chunk\",\"created\":${unix_now()},\"model\":\"openclaw\",\"choices\":[{\"index\":0,"
+    let tx = std.bytes.Bytes.new()
+    let head = http.begin_response(mut tx, 200, http.date_header(std.sys.Clock.wall()))
+    let _ = head.header(mut tx, "Content-Type", "text/event-stream; charset=utf-8")
+    let _ = head.header(mut tx, "Cache-Control", "no-store")
+    let _ = head.header(mut tx, "X-Accel-Buffering", "no")
+    let _ = head.header(mut tx, "Link", SOURCE_LINK)
+    let _ = head.header(mut tx, "Connection", "close")
+    http.finish_headers(mut tx, move head)
+    tx.push_str(chat_chunk(prefix, r#"{"role":"assistant"}"#))
+    write_all(socket, tx, deadline)?
+
+    tx.clear()
+    // Finish a sent Dot turn even if the phone disconnects. Its receipt
+    // is needed to avoid a duplicate send when the user checks again.
+    match complete(state, client, chat) {
+        .Ok(reply) => {
+            send_content(socket, prefix, reply, deadline)?
+            tx.push_str(chat_chunk(prefix, "{}", "\"stop\""))
+        },
+        .Err(_) => tx.push_str("data: {\"error\":{\"message\":\"Dot unavailable\"}}\n\n"),
+    }
+    tx.push_str("data: [DONE]\n\n")
+    write_all(socket, tx, deadline)?
+}
+
+priv fn send_content(socket: std.os.Fd, prefix: str, text: str, deadline: u64)
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { Rejected } {
+    let tx = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.num.min(start + 4096, text.len())
+        while !std.text.is_char_boundary(text, end) { end -= 1 }
+        let content = std.json.encode(text[start..end])
+        tx.push_str(chat_chunk(prefix, "{\"content\":$content}"))
+        write_all(socket, tx, deadline)?
+        tx.clear()
+        start = end
+    }
+}

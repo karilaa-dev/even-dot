@@ -6,26 +6,14 @@ pkg/chatgpt in github.com/beeper/chatgpt-dots.
 Copyright (c) 2026 Beeper, GNU AGPL version 3.
 https://github.com/beeper/chatgpt-dots/tree/99a7e1d463cb3c085724a76e57cd207b110818c9
 
-Built with Blood 0.0.23 and its standard library, HTTP and HTML packages.
+Built with Blood 0.0.25 and its standard library, HTTP and HTML packages.
 Copyright (c) 2026 Anomaly, MIT License.
-https://github.com/anomalyco/blood/tree/v0.0.23
+https://github.com/anomalyco/blood/tree/v0.0.25
 See licenses/blood/ for the license and third-party notices.
 The exact Blood package revisions and hashes are in package.lock.
 
 The Docker image bundles the unmodified OpenAI Codex app-server.
-https://github.com/openai/codex/releases/tag/rust-v0.177.1
+https://github.com/openai/codex/releases/tag/rust-v0.180.0
 See licenses/codex-LICENSE and licenses/codex-NOTICE for its terms.
 The image uses Debian's dynamically linked libraries, including libcurl and
 OpenSSL. Debian package notices are in /usr/share/doc/*/copyright.
-
-For voice input the image bundles the whisper.cpp CPU CLI, v1.9.6.
-Copyright (c) 2023-2026 The ggml authors, MIT License.
-https://github.com/ggml-org/whisper.cpp/tree/v1.9.6
-See licenses/whisper-cpp-LICENSE.
-The quantized multilingual Whisper base model is from
-https://huggingface.co/ggerganov/whisper.cpp/blob/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-base-q5_1.bin
-Copyright (c) 2022 OpenAI, MIT License. See licenses/whisper-LICENSE.
-
-The separate Even Dot glasses package uses @evenrealities/even_hub_sdk
-and @evenrealities/pretext under the MIT License. Version pins are in
-glasses/package-lock.json. The package includes its own license notices.

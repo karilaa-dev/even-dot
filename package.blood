@@ -1,7 +1,7 @@
 Package {
     name: "even_dot"
     entry: "even_dot.main"
-    toolchain: "0.0.23"
+    toolchain: "0.0.25"
     deps: [
         Dep { name: "html", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

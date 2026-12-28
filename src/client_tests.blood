@@ -6,6 +6,7 @@ priv struct Fixture {
     page: str = ANSWER_JSON
     reads: u64 = 0
     empty_reads: u64 = 0
+    expected_text: str = "hello"
     sends: u64 = 0
     bad_ack: bool = false
     lose_send: bool = false
@@ -27,7 +28,7 @@ priv fn fixture_body(mut f: Fixture, request: Outgoing) -> str fails { Error } {
         f.sends += 1
         if f.lose_send { fail .Transport }
         let post = std.json.decode<Post>(request.body) catch { _ => fail .Invalid }
-        if post.request_id != post.idempotency_token || post.content.text != "hello" ||
+        if post.request_id != post.idempotency_token || post.content.text != f.expected_text ||
             (std.Uuid.parse(post.request_id) catch { _ => fail .Invalid }).version() != 4 { fail .Invalid }
         let id = if f.bad_ack { "wrong" } else { post.request_id.clone() }
         return "{\"id\":\"sent\",\"request_id\":\"$id\",\"account_user_id\":\"me\",\"created_at\":\"2026-01-01T00:00:01Z\"}"

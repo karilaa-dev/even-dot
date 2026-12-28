@@ -16,7 +16,6 @@ priv struct Shown {
 
 priv struct Receipt {
     sent: Sent
-    turn: str = ""
     shown: Vec<Shown> = []
     expires: u64 = 0
 }

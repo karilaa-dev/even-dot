@@ -89,11 +89,7 @@ priv fn reserve_turn(state: Shared<Mutex<Portal>>, hash: str) -> (Dot, str, Opti
     }
 }
 
-priv fn turn_key(sent: Sent, turn: str) -> str needs { Crypto } {
-    if turn.is_empty() { std.enc.hex_str(digest(sent.id)) } else { turn.clone() }
-}
-
-priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, text: str, turn: str) -> str
+priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, text: str) -> str
     needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } fails { Error } {
     let check = checks_replies(text)
     let (dot, dir, recent) = reserve_turn(state, hash)?
@@ -112,7 +108,7 @@ priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>
                         p.recent = .None
                         if accepted is .Some(sent) {
                             p.recent = .Some(Receipt {
-                                sent: sent.clone(), turn: turn_key(sent, turn), expires: std.sys.Clock.now() + CHECK_WINDOW
+                                sent: sent.clone(), expires: std.sys.Clock.now() + CHECK_WINDOW
                             })
                         }
                     }
@@ -121,62 +117,27 @@ priv fn dispatch_turn(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>
             },
         }
     }
-    if !check {
-        // A phone can recover a lost response by its own opaque identifier.
-        // Never expose a ChatGPT message or room ID to the WebView.
-        reply.receipt.turn = turn_key(reply.receipt.sent, turn)
-    }
     Shared.with_mutex(state) { mut p =>
         if p.cfg.token_sha256 == hash { p.recent = .Some(reply.receipt.clone()) }
     }
     reply.text
 }
 
-@derive(std.Json)
-priv struct Snapshot {
-    turn: str
-    text: str
-}
-
-// Re-read the whole current answer from its acknowledgement. A dropped GET
-// costs nothing, edits replace earlier text, and this never consumes new
-// messages from the Custom Agent's separate "Check Dot replies" cursor.
-priv fn snapshot(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, hash: str, turn: str) -> http.Response
-    needs { Remote, Device, std.sys.Fs, std.sys.Clock, Crypto } {
-    let (dot, _, recent) = reserve_turn(state, hash) catch { e => return reply_error(e) }
-    defer { Shared.with_mutex(state) { mut p => p.in_turn = false } }
-    let empty = http.Response.empty(204).with_header("Cache-Control", "no-store")
-    let .Some(previous) = recent else { return move empty }
-    if !turn.is_empty() && turn != previous.turn { return move empty }
-    let fresh = Receipt { sent: previous.sent.clone() }
-    let .Ok(text) = (try read_reply(client, dot, mut fresh, std.sys.Clock.now() + 10 * SECOND)) else {
-        return reply_error(.Provider)
-    }
-    if !(Shared.with_mutex(state) { mut p => p.cfg.token_sha256 == hash }) { return api_error(401, "unauthorized") }
-    if text.trim().is_empty() { return move empty }
-    api_json(200, std.json.encode(Snapshot { turn: previous.turn, text: link_labels(text) }))
-}
-
-priv fn route(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, req: Request) -> http.Response
-    needs { Remote, Device, Wake, LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, Crypto } {
-    let (web, hash, voice) = Shared.with_mutex(state) { mut p =>
+priv fn route(state: Shared<Mutex<Portal>>, req: Request) -> Route
+    needs { LoginJobs, std.sys.Random, std.sys.Fs, std.sys.Clock, Crypto } {
+    let (web, hash) = Shared.with_mutex(state) { mut p =>
         let token = if p.active.is_some() { p.cfg.token_sha256.clone() } else { "" }
-        (!p.web.host.is_empty(), token, !p.speech.model.is_empty())
+        (!p.web.host.is_empty(), token)
     }
     if web && !req.path.starts_with("/v1/") {
         let response = Shared.with_mutex(state) { mut p => admin_response(mut p, req) }
-        return secure_page(move response)
+        return .Respond(secure_page(move response))
     }
-    protected_api(req, hash) { =>
-        if req.path == TRANSCRIBE { return transcribe(state, req, hash) }
-        let turn = header(req, "X-Even-Dot-Turn")
-        if !hex_digest(turn) && (req.headers.any { item => item.0.eq_ignore_ascii_case("X-Even-Dot-Turn") }) {
-            return api_error(400, "invalid turn ID")
-        }
-        if req.path == REPLIES {
-            if !(req.method is .Get) { return api_error(405, "method not allowed").with_header("Allow", "GET") }
-            return snapshot(state, client, hash, turn)
-        }
-        even_api(req, voice) { text => try dispatch_turn(state, client, hash, text, turn) }
-    }
+    even_api(req, hash)
+}
+
+priv fn complete(state: Shared<Mutex<Portal>>, client: Shared<Mutex<Client>>, chat: Chat) -> Result<str, Error>
+    needs { Remote, Device, Wake, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto } {
+    let result = try dispatch_turn(state, client, chat.hash, chat.text)
+    try visible_reply(chat, result)
 }

@@ -16,7 +16,7 @@ priv fn release_test_worker(move w: TestWorker) needs { std.sys.Net } {
 }
 
 priv fn test_connection(w: TestWorker, queues: Channels)
-    needs { std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, Crypto } {
+    needs { std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
     provide { FakeRemote(w.fixture), FakeDevice(w.fixture), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
         let fd = queues.sockets.recv() catch { std.sync.ChannelClosed {} => return }
         defer std.sys.Net.close_quiet(move fd)
@@ -35,22 +35,37 @@ priv fn first_read(w: TestWorker) -> bool needs { std.sys.Clock } {
     true
 }
 
+// The assistant should see the stream open before the first Dot reply.
+priv fn stream_open(phone: std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + SECOND / 4
+    while rx.len() < 4096 {
+        receive(phone, mut rx, deadline) catch { Rejected { .. } => return false }
+        let prefix = rx.to_str() ?? ""
+        if prefix.ends_with("\n\n") {
+            return prefix.contains("text/event-stream") && prefix.contains(r#""role":"assistant""#) &&
+                !prefix.contains("[DONE]")
+        }
+    }
+    false
+}
+
 priv fn exercise_busy_turn(w: TestWorker, queues: Channels) -> bool
-    needs { std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, Crypto } {
+    needs { std.os.Libc, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Crypto } {
     provide { FakeRemote(w.fixture), FakeDevice(w.fixture), SignalQueue(queues.signals), LoginQueue(queues.logins) } {
         let req = model_request("key")
-        let models = route(w.state, w.client, req)
+        let models = json_route(w.state, w.client, req)
         req.method = .Post
         req.path = COMPLETIONS
         req.body = QUESTION.replace("new", "hello")
-        let busy = route(w.state, w.client, req)
+        let busy = json_route(w.state, w.client, req)
         let subscribed = true
         let notification = try receive_signals(mut subscribed, ADDED, "dm")
         models.status == 200 && busy.status == 409 && notification.is_ok()
     }
 }
 
-test "an accepted turn survives a phone disconnect, remains exclusive and wakes on a signal" {
+test "a Faceclaw stream opens immediately, survives a phone disconnect, remains exclusive and wakes on a signal" {
     provide { std.sys.Host, std.sys.Threads.Live, Crypto, std.os.Libc } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -64,8 +79,7 @@ test "an accepted turn survives a phone disconnect, remains exclusive and wakes 
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let phone = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
-        let body = QUESTION.replace("new", "hello")
-        let wire = "POST $COMPLETIONS HTTP/1.1\r\nHost: dot.test\r\nAuthorization: Bearer key\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let wire = stream_request(FACECLAW)
         std.sys.Net.send(phone, wire) catch {
             e => {
                 std.sys.Net.close_quiet(move phone)
@@ -95,7 +109,7 @@ test "an accepted turn survives a phone disconnect, remains exclusive and wakes 
         }
         match move thread {
             .Ok(t) => {
-                let waiting = first_read(w)
+                let waiting = first_read(w) && stream_open(phone)
                 std.sys.Net.close_quiet(move phone)
                 let ok = Shared.with<Channels, bool>(w.shared) { q => exercise_busy_turn(w, q) }
                 std.sys.Thread.join(move t)
