@@ -226,14 +226,26 @@ export function cards(caps: GlassesCapabilities, view: View, agent = "Dot") {
       else if (receiptY !== undefined && y < receiptY + mark.h + 3 && x + w + pad + 6 > receiptX) {
         receiptY = undefined
       }
-      if (rich && section && !busy) {
+      if (section && !busy) {
         for (const [r, line] of section.rows.entries()) {
           for (const [i, accent] of line.accents.entries()) {
-            if (elements.length - emojiCount >= budget - 9 || !accent.width) break
+            if ((rich && elements.length - emojiCount >= budget - 9) || !accent.width) break
             const name = id + "r" + r + "a" + i
             const {style, text, width} = accent
             const start = x + accent.x
             const lineTop = textY + r * row
+            if (!rich) {
+              // Stock G2 has no spare text slots for shapes. Use a spare
+              // bitmap for the underline, reserving emoji and the receipt.
+              if (style !== "link" || imageSlots <= Number(receiptY !== undefined)) continue
+              const w = Math.min(Math.ceil(width), max?.width ?? Infinity)
+              if (w < 1 || (max && max.height < 2)) continue
+              const ink = "e".repeat(w)
+              put({type: "image", id: name, data: pixelArtPng([ink, ink]),
+                box: {x: box.x + size("  ") + accent.x, y: lineTop + row - 5, w, h: 2}})
+              imageSlots--
+              continue
+            }
             if (style === "strong" || style === "heading") label(name, measure.paint(text), start + 1, lineTop, 15)
             else {
               const offset = style === "del" ? Math.round(row * .55) : row - 1

@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState, type FormEvent} from "react"
 import {MiniappHeader, useColorScheme, useSafeArea} from "@glassly/miniapp/react"
-import {NATIVE_PHRASE, type SetupError, type State} from "../shared/channels"
+import {NATIVE_PHRASE, type ScribeOptions, type SetupError, type State} from "../shared/channels"
 import {isNative, wakePhrase} from "../shared/phrase"
 import {Chat} from "./Chat"
 
@@ -18,6 +18,9 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
   const {settings} = state
   const [name, setName] = useState(settings?.name ?? "")
   const [phrase, setPhrase] = useState(settings?.phrase ?? "")
+  const [source, setSource] = useState(settings?.scribe ? "scribe" : settings?.localOnly ? "local" : "glassly")
+  const [language, setLanguage] = useState<ScribeOptions["language"]>(settings?.scribe?.language ?? "en-ru")
+  const cloud = source === "scribe"
   const previousPhrase = useRef("")
   const agent = name.trim() || state.detected || "Dot"
   const [visible, setVisible] = useState(false)
@@ -37,7 +40,11 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
     try {
       const problem = await glassly.request("connect", {
         url: String(values.get("url")), token: String(values.get("token")),
-        name, phrase, localOnly: values.has("localOnly"),
+        name, phrase, localOnly: source === "local",
+        ...(cloud && {
+          scribe: {language, mixed: language === "en-ru" && values.has("mixed")},
+          openRouterKey: String(values.get("openRouterKey") ?? ""),
+        }),
       }, {timeout: 25000})
       if (!problem) {
         close()
@@ -57,7 +64,7 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
     }
   }
 
-  function field(name: "url" | "token" | "phrase" | "name", hint?: string) {
+  function field(name: "url" | "token" | "phrase" | "name" | "openRouterKey", hint?: string) {
     const invalid = failure?.field === name
     return {
       id: name, name, "aria-invalid": invalid,
@@ -106,9 +113,10 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
       </div>
       {problem("name")}{problem("phrase")}
       <p className="hint" id="speech-hint">
-        {native ? "Your phone detects “Hey Glassly” locally before transcribing." :
+        {native ? "Your phone detects “Hey Glassly” locally. Wait for Listening, then ask your question." :
+          cloud ? "Custom wake phrases need a downloaded Glassly speech model. Wait for Listening before asking." :
           "Leave both blank for “Hey” and your agent’s name. Glassly transcribes continuously while listening."}
-        {" "}Keep Always On enabled in Glassly to use voice in other apps. Pause stops the mic.
+        {" "}Keep Always On enabled for voice in other apps.
       </p>
       {state.nativeAvailable && (
         <button type="button" className="quiet native" disabled={busy}
@@ -120,12 +128,41 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
           Use {native ? "custom phrase" : "local “Hey Glassly” detector"}
         </button>
       )}
-      <label htmlFor="localOnly" className="option">
-        <input type="checkbox" id="localOnly" name="localOnly" disabled={busy} defaultChecked={settings?.localOnly} />
-        <span>On-device transcription only
-          <small>Off uses your Glassly source. On requires a downloaded model.</small>
-        </span>
-      </label>
+      <div className="speech-source">
+        <label htmlFor="source">Transcription</label>
+        <select id="source" value={source} disabled={busy} onChange={event => {
+          setSource(event.target.value)
+          setFailure(null)
+        }}>
+          <option value="glassly">Glassly default</option>
+          <option value="local">On device only</option>
+          <option value="scribe">OpenRouter · Scribe v3 Live</option>
+        </select>
+        {cloud ? <>
+          <label htmlFor="language">Recognize</label>
+          <select id="language" value={language} disabled={busy}
+            onChange={event => setLanguage(event.target.value as ScribeOptions["language"])}>
+            <option value="en-ru">English + Русский</option>
+            <option value="en">English</option>
+            <option value="ru">Русский</option>
+          </select>
+          {language === "en-ru" && <label className="option">
+            <input type="checkbox" name="mixed" disabled={busy} defaultChecked={settings?.scribe?.mixed}/>
+            <span>Mix languages in a sentence
+              <small>May pick up other languages or background speech.</small>
+            </span>
+          </label>}
+          <label htmlFor="openRouterKey">OpenRouter API key</label>
+          <input {...field("openRouterKey", "router-hint")} type="password" autoComplete="off"
+            placeholder={settings?.scribe ? "Leave blank to keep saved key" : "sk-or-…"} required={!settings?.scribe}/>
+          {problem("openRouterKey")}
+          <p className="hint" id="router-hint">Use a key with Global Realtime access. After wake-up, audio streams
+            to OpenRouter and ElevenLabs. Session charges apply. The key stays in Glassly’s secure storage.</p>
+        </> : <p className="hint">
+          {source === "local" ? "Requires a speech model downloaded in Glassly." : "Follows your Glassly transcription settings."}
+          {settings?.scribe && " Saving removes your OpenRouter key from this phone."}
+        </p>}
+      </div>
     </>
   )
 
@@ -144,6 +181,7 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
           {voice}
         </details>
         <p className="hint">{!state.micAllowed ? "You can type now. Allow microphone access in Glassly to use voice." :
+          cloud ? "Scribe streams your question to OpenRouter after wake-up." :
           native ? "Say “Hey Glassly” to start transcription, even in another app." :
           "Glassly transcribes continuously, even in other apps, to catch " + (phrase || name ?
             "“" + wakePhrase(phrase, agent) + "”." : "“Hey” and your agent’s name.")}</p>
@@ -152,7 +190,7 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
       {!settings && state.error && !failure && <p role="alert">{state.error}</p>}
       <div className="line save">
         <button type="submit" className="primary" disabled={busy}>
-          {pending ? "Checking bridge…" : settings ? "Save settings" : state.micAllowed ? "Connect & listen" : "Connect"}
+          {pending ? "Checking settings…" : settings ? "Save settings" : state.micAllowed ? "Connect & listen" : "Connect"}
         </button>
         {settings && <button type="button" className="quiet" onClick={close} disabled={busy}>Cancel</button>}
       </div>
@@ -166,7 +204,7 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
           </div>}
           <details>
             <summary>Disconnect this phone</summary>
-            <p className="hint">Remove the token and chat from this phone. Your conversation in ChatGPT stays intact.</p>
+            <p className="hint">Remove saved credentials and chat from this phone. Your conversation in ChatGPT stays intact.</p>
             <button type="button" className="danger" disabled={busy}
               onClick={() => glassly.send("forget", {})}>Forget bridge</button>
             {state.error && <p role="alert">{state.error}</p>}

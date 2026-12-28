@@ -5,15 +5,22 @@ export const DEFAULT_PHRASE = "Hey Dot"
 export const NATIVE_PHRASE = "Hey Glassly"
 export const CHECK_REPLIES = "Check Dot replies"
 
+export interface ScribeOptions {
+  language: "en" | "ru" | "en-ru"
+  mixed: boolean
+}
+
 export interface Settings {
   url: string
   name?: string
   phrase: string
   localOnly: boolean
+  scribe?: ScribeOptions
 }
 
 export interface Setup extends Settings {
   token: string
+  openRouterKey?: string
 }
 
 export interface SetupError {

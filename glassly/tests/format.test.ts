@@ -28,16 +28,17 @@ test("unsafe schemes and credential-bearing links never get a phone action", () 
   }
 })
 
-test("only the link name reaches the lenses, visibly distinct on both firmware profiles", () => {
+test("both firmware profiles underline bare link labels", () => {
   const message = formatMessage(0, "See [the sky map](https://example.test/sky?target=private).")
   for (const rich of [true, false]) {
     const layout = cards({modelName: "Even Realities G2", display: {
       width: 576, height: 288, canPosition: true, shapes: ["rect"], maxTextElements: rich ? 120 : 6,
-      animation: rich, depth: rich,
+      animation: rich, depth: rich, maxImageElements: 4,
     }}, {kind: "replies", messages: [message]})
     const frame = layout.draw(0)
     expect(JSON.stringify(frame)).not.toContain("example.test")
-    expect(layout.pages[0].text).toBe("See [the sky map].")
-    expect(frame.some(el => el.type === "rect" && el.id === "m0p0r0a0" && el.box.h === 2)).toBe(rich)
+    expect(layout.pages[0].text).toBe("See the sky map.")
+    expect(layout.pages[0].sections[0].rows[0].accents[0].text).toBe("the sky map")
+    expect(frame.find(el => el.id === "m0p0r0a0")).toMatchObject({type: rich ? "rect" : "image", box: {h: 2}})
   }
 })

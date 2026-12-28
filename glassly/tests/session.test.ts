@@ -281,3 +281,47 @@ test("a new typed question keeps late replies in the correct exchange, even with
   vi.advanceTimersByTime(60000)
   expect(fetch).toHaveBeenCalledTimes(4)
 })
+
+test("OpenRouter catalog access is verified before saving and never forwarded to Dot or phone state", async () => {
+  const key = "sk-or-" + "example".repeat(6)
+  const scribe = {language: "en-ru", mixed: true} as const
+  const input = {...settings, token: "", openRouterKey: key, scribe}
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response(key, {status: 403}))
+    .mockResolvedValueOnce(Response.json({data: [{id: "other"}]}))
+    .mockResolvedValueOnce(Response.json({data: [{id: "elevenlabs/scribe-v3-live"}]}))
+    .mockResolvedValueOnce(models())
+    .mockResolvedValueOnce(models())
+    .mockResolvedValueOnce(models())
+  const p = await launch({saved: {...settings, enabled: true}})
+  const failure = await p.event("connect", input)
+  expect(failure).toMatchObject({field: "openRouterKey"})
+  expect(JSON.stringify(failure)).not.toContain(key)
+  expect(await p.event("connect", input)).toMatchObject({field: "openRouterKey"})
+  expect(p.saved()).not.toHaveProperty("scribe")
+  expect(p.read().active).toBeTrue()
+  expect(await p.event("connect", input)).toBeNull()
+  expect(p.saved()?.openRouterKey).toBe(key)
+  expect(p.read().settings?.scribe).toEqual(scribe)
+  expect(JSON.stringify(p.read())).not.toContain(key)
+  const russian = {language: "ru", mixed: false} as const
+  expect(await p.event("connect", {...input, openRouterKey: "", scribe: russian})).toBeNull()
+  expect(p.saved()?.openRouterKey).toBe(key)
+  await p.event("listen", {enabled: false})
+  p.disconnect()
+  const restarted = await launch({saved: p.saved()})
+  expect(restarted.read().settings?.scribe).toEqual(russian)
+  expect(restarted.read().enabled).toBeFalse()
+  expect(JSON.stringify(restarted.read())).not.toContain(key)
+  expect(await restarted.event("connect", settings)).toBeNull()
+  expect(restarted.saved()).not.toHaveProperty("openRouterKey")
+  restarted.disconnect()
+  expect(fetch).toHaveBeenCalledTimes(6)
+  for (const [i, [target, options]] of fetch.mock.calls.entries()) {
+    const catalog = i < 3
+    expect(target).toBe(catalog ? "https://openrouter.ai/api/alpha/realtime/models" : url + "/models")
+    expect(new Headers(options?.headers).get("Authorization")).toBe("Bearer " + (catalog ? key : token))
+    expect(options?.body).toBeUndefined()
+    expect(options?.redirect).toBe("error")
+  }
+})

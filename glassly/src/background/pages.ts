@@ -34,13 +34,11 @@ interface Layout {
   firstImages?: number
 }
 
-// The lenses have no browser, fonts or inline styling engine. Mark links
-// even on stock glasses and record the exact pixel runs for richer displays.
+// Keep the label intact. Rich displays underline its measured span.
 function lines(message: DotMessage, layout: Layout) {
   const {measure, width} = layout
   const fragments = (message.runs ?? [{text: message.text}]).map(({text, style}) => ({
-    style, text: lensText(style === "link" ? "[" + text + "]" : style === "heading" ? text.toUpperCase() : text,
-      layout.images > 0),
+    style, text: lensText(style === "heading" ? text.toUpperCase() : text, layout.images > 0),
   }))
   const text = fragments.map(f => f.text).join("").split(/\r?\n(?:[ \t]*\r?\n)+/)
     .map(p => normalizeDisplayText(p)).join("\n\n")

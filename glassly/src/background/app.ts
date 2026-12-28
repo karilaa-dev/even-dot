@@ -5,6 +5,7 @@ import {askDot, BridgeError, configure, errorMessage, isCheck, mergeMessages, ve
 import {glassesDisplay} from "./display"
 import {FOLLOW_MS, followReplies} from "./followups"
 import {listen} from "./voice"
+import {checkScribe} from "./scribe"
 
 const SECRET = "bridge"
 
@@ -43,6 +44,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
   function state(): State {
     const settings = connection && {
       url: connection.url, name: connection.name, phrase: connection.phrase, localOnly: connection.localOnly,
+      scribe: connection.scribe,
     }
     return {
       phase, settings, agent: agent(), detected: connection?.detected ?? "", enabled: !!connection?.enabled, active: !!voice, saving,
@@ -73,6 +75,7 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       else display.cancelCapture()
       unread = undefined
     } else {
+      voiceError = ""
       phase = text ? "transcribing" : "listening"
       display.capture(text)
     }
@@ -90,7 +93,8 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       voiceError = "Hey Glassly is unavailable on this phone. Choose a different wake phrase."
       return
     }
-    voice = listen(session, {url: connection.url, phrase: phrase(), localOnly: connection.localOnly}, preview, text => {
+    const {url, localOnly, scribe, openRouterKey} = connection
+    voice = listen(session, {url, phrase: phrase(), localOnly, scribe, openRouterKey}, preview, text => {
       stopVoice()
       // Suppress a repeated final that arrives just after a fast answer.
       if (text === lastVoice && Date.now() - lastVoiceAt < 2500) {
@@ -102,6 +106,10 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       lastVoiceAt = Date.now()
       lastVoice = text
       void ask(checkCommand(text, agent()) ? CHECK_REPLIES : text)
+    }, message => {
+      voiceError = message
+      display.show("error", message, 6500)
+      publish()
     })
   }
 
@@ -240,6 +248,10 @@ export function startEvenDot(session: MiniappSession<Channels>) {
     publish()
     try {
       if (next) {
+        if (verify && next.openRouterKey && next.openRouterKey !== connection?.openRouterKey) {
+          const message = await checkScribe(next.openRouterKey)
+          if (message) return {field: "openRouterKey" as const, message}
+        }
         if (verify) Object.assign(next, await verifyBridge(next))
         await session.secrets.set(SECRET, next)
       } else {

@@ -198,7 +198,7 @@ for (const rich of [true, false]) {
     expect(new Set(cells.map(e => e.data)).size).toBe(10)
     const labeled = cards(caps, {kind: "replies", messages: [{index: 1, text: "Sky 🌌",
       runs: [{text: "Sky 🌌", style: "link", href: "https://example.invalid"}]}]}).draw(0)
-    expect(labeled.some(el => el.type === "text" && el.text.includes("[Sky"))).toBeTrue()
+    expect(labeled.some(el => el.type === "text" && el.text.trimStart().startsWith("Sky"))).toBeTrue()
     expect(labeled.some(el => el.id?.includes("-emoji-"))).toBeTrue()
     expect(JSON.stringify(labeled)).not.toContain("invalid")
   })

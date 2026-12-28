@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/@glassly/miniapp-cli/schema/miniapp.schema.json",
   "packageName": "dev.karilaa.evendot",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "name": "Even Dot",
   "description": "Ask your ChatGPT Dot by voice through a private even-dot bridge. Choose a wake phrase and read replies on your glasses or phone.",
   "tagline": "Say a phrase to talk to your Dot",
@@ -19,7 +19,7 @@
     {
       "type": "MICROPHONE",
       "required": false,
-      "description": "Listen for your phrase even while another app is open. Pause voice in Even Dot at any time."
+      "description": "Detect your phrase in the background. If you select OpenRouter, stream your question after wake-up to Scribe. Pause anytime."
     },
     {
       "type": "DISPLAY_SURFACES",

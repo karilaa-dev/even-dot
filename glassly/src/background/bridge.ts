@@ -48,7 +48,19 @@ export function configure(input: Setup, saved: Connection | null, nativeAvailabl
     return {field: "phrase", message: "This phone has no Hey Glassly detector. Choose a different phrase."}
   }
   if (typeof input.localOnly !== "boolean") return {message: "Choose a transcription setting."}
-  return {url, ...(name && {name}), phrase, localOnly: input.localOnly, token, enabled: saved?.enabled ?? true}
+  const next: Connection = {url, ...(name && {name}), phrase, localOnly: input.localOnly, token, enabled: saved?.enabled ?? true}
+  if (input.scribe !== undefined) {
+    const {language, mixed} = input.scribe ?? {}
+    if (input.localOnly || !["en", "ru", "en-ru"].includes(language) || typeof mixed !== "boolean" ||
+        (mixed && language !== "en-ru")) return {message: "Choose English, Russian or both for OpenRouter."}
+    const key = (typeof input.openRouterKey === "string" ? input.openRouterKey.trim() : "") || saved?.openRouterKey
+    if (!key || !/^sk-or-[a-zA-Z0-9_-]{16,256}$/.test(key)) {
+      return {field: "openRouterKey", message: "Enter an OpenRouter API key starting with sk-or-."}
+    }
+    next.scribe = {language, mixed}
+    next.openRouterKey = key
+  }
+  return next
 }
 
 export class BridgeError extends Error {

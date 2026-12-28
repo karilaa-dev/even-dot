@@ -9,7 +9,7 @@ the right and each reply in its own bubble on the left.
 ## Install and connect
 
 1. Use Glassly 0.5.9 or later with miniapp support.
-   [Download Even Dot 1.1.3 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.3/dev.karilaa.evendot-1.1.3.gls)
+   [Download Even Dot 1.2.0 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.0/dev.karilaa.evendot-1.2.0.gls)
    and save the `.gls` file on your phone. You can also
    [build it locally](#build-and-test).
 2. In the Glassly phone app, open the **main Settings screen**. If **Miniapp
@@ -70,19 +70,58 @@ or tap **Show on glasses** once the screen is available.
   listening. The miniapp matches whole words at the start of the transcript.
   Your [Glassly transcription setting](https://docs.glasslyos.com/app-devs/core-concepts/microphone/speech-to-text/)
   determines whether that can use cloud audio processing and transcription
-  minutes. **On-device transcription only** requires a downloaded local
-  speech model. It applies to this miniapp’s listener.
+  minutes. **On device only** requires a downloaded local speech model.
+  It applies to this miniapp’s listener. OpenRouter mode always requests
+  local recognition for custom wake phrases.
 - **Hey Glassly** uses the phone’s [local wake detector](https://docs.glasslyos.com/app-devs/core-concepts/microphone/wake-word/)
   when available. Transcription starts after detection. Speak your
   question when you see the listening panel.
-- You can say the phrase alone and then ask a question. A tap or
-  **“Cancel”** dismisses capture. It also times out after 15 seconds without
+- You can say the phrase alone and then ask a question. A tap,
+  **“Cancel”** or **“Отмена”** dismisses capture. It also times out after 15 seconds without
   speech updates. The bridge receives the final question as text. Audio,
   unrelated speech, partial transcripts and local chat history stay out of
   the bridge request.
 - **Pause** switches off Even Dot’s microphone subscription and persists
   across restarts. Typing and late replies still work. Stopping the
   miniapp explicitly also stops its background work.
+
+### OpenRouter streaming
+
+1. In Even Dot on your phone, open **Settings → Transcription → OpenRouter · Scribe v3 Live**.
+   During first setup, expand **Voice settings** to reach the same controls.
+2. Choose **English**, **Русский** or **English + Русский**. The bilingual option
+   requests English as the primary language and Russian as the secondary one.
+   Turn on **Mix languages in a sentence** for speech like “Проверь GitHub issues”.
+   Mixed mode can pick up background speech in other languages. Detection is
+   imperfect, especially on short requests. See [Scribe language options](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/language-options).
+3. Enter a personal OpenRouter key with [Realtime access in the Global region](https://openrouter.ai/docs/guides/overview/multimodal/realtime).
+   Save settings to check model access. Saving does not send audio. Leave the
+   key blank on subsequent edits to keep it. Switching to another transcription
+   source and saving, or forgetting the bridge, removes it from Even Dot.
+4. Say **Hey Glassly** with the local detector selected, or use a custom
+   phrase with a downloaded on-device recognition model. For custom phrases,
+   allow offline recognition in Glassly. Wait for **Listening**, then speak.
+   Partial text appears on the glasses. Pause to send the final question.
+
+<img src="docs/phone-scribe.png" width="300" alt="Even Dot voice settings with English and Russian selected for Scribe v3 Live">
+
+This option changes only Even Dot. Glassly stores your key in its secret store
+on the phone. The background miniapp opens a paid WebSocket session directly
+to OpenRouter for ElevenLabs Scribe v3 Live when microphone audio arrives after
+wake-up. The Dot bridge receives only the final question. Canceling closes the
+stream and prevents submission to Dot. Audio already streamed has reached the
+transcription service. Sessions end after one question or at most 60 seconds.
+
+For a custom phrase and question spoken together, Even Dot can temporarily
+hold up to 12 seconds of the current speech in phone memory. It sends that
+clip, including the phrase, only after local wake confirmation. This needs
+Glassly voice activity events. For the native detector, capture begins at wake.
+
+OpenRouter Realtime is in alpha. A successful catalog check does not verify
+the WebSocket language options. Glassly must deliver [raw microphone audio](https://docs.glasslyos.com/app-devs/core-concepts/microphone/audio-chunks/)
+in 16 kHz mono PCM. If no audio arrives, the format is unsupported or the
+provider fails, the question is not sent. Try **Glassly default** to use
+the original listener. No bridge update is required.
 
 ## Reading a conversation
 
@@ -109,7 +148,8 @@ you started from idle. Stock G2 keeps recent messages above a flat capture panel
   and advances automatically. Tap to hold or resume. Swipe up or down to
   review pages. Tap on the last page to dismiss. **Show on glasses** replays
   the latest exchange.
-- The glasses mark links by name in brackets. Tap an underlined name on the
+- The glasses show link names without brackets. The main chat underlines
+  links when the display has room. Tap an underlined name on the
   phone to open it. A bare web address uses the host as its label. Read
   interactive cards and approvals in ChatGPT.
 - The phone keeps the latest exchange and up to five earlier exchanges
@@ -151,7 +191,7 @@ bun test
 bun run pack
 ```
 
-The Glassly CLI writes `build/dev.karilaa.evendot-1.1.3.gls`. Packing
+The Glassly CLI writes `build/dev.karilaa.evendot-1.2.0.gls`. Packing
 builds a production bundle locally. It does not publish a release.
 The automated tests use synthetic data and no live account.
 
