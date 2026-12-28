@@ -1,0 +1,160 @@
+# Even Dot for Glassly
+
+Talk to your paired ChatGPT Dot through the [even-dot bridge](../README.md).
+Speak a wake phrase or type a question. The glasses show your question on
+the right and each reply in its own bubble on the left.
+
+![Three replies and one question on a G2 with Glassly firmware](docs/glasses-chat.png)
+
+## Install and connect
+
+1. Use Glassly 0.5.9 or later with miniapp support.
+   [Download Even Dot 1.1.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.2/dev.karilaa.evendot-1.1.2.gls)
+   and save the `.gls` file on your phone. You can also
+   [build it locally](#build-and-test).
+2. In the Glassly phone app, open the **main Settings screen**. If **Miniapp
+   developer settings** is hidden, scroll to the bottom and **tap the version
+   number 10 times quickly**. Wait for “Debug mode enabled!” If needed, turn
+   on **Settings → Debug settings → Developer Tools**.
+3. Under **Advanced settings**, open **Miniapp developer settings → Install
+   Miniapp from File**. Select the `.gls` file and tap **Install**.
+   See [Glassly’s installation guide](https://docs.glasslyos.com/app-devs/getting-started/distribution/).
+4. Open **Even Dot**. Allow microphone access for voice and display surfaces
+   for replies alongside other apps. You can also skip voice and type.
+   On the phone, connect to the private network that serves your bridge.
+5. Enter the **Compatible API URL** and **connection token** from the
+   [bridge setup page](../README.md#private-web-login). An existing token
+   works. For a manual bridge, use the private HTTPS address ending in
+   `/v1`. Keep ChatGPT credentials and OpenAI API keys out of this form.
+6. Tap **Connect & listen**. This checks the model list and saves the
+   connection in Glassly’s secret store without sending a chat message.
+   Say the phrase on the phone followed by your question, such as
+   **“Hey Mira, when should I watch the moonrise?”**
+
+### Listening in the background
+
+After setup, open Even Dot from the glasses menu or the phone. With listening
+enabled, either launch waits silently for your wake phrase. Reopening the app
+keeps earlier replies on the phone and leaves any live dictation running.
+Say your phrase to bring up the listening panel. You can check permissions,
+resume paused listening or replay a reply from the phone.
+
+Leave [Always On](https://docs.glasslyos.com/app-devs/core-concepts/miniapp-manifest/#always-on-miniapps)
+enabled for Even Dot in Glassly’s app switcher. It is on by default.
+Check it after an upgrade because Glassly remembers your choice.
+You can close the phone page, switch to Assist and say your usual phrase.
+There is no need to leave an empty Even Dot window open. Use a distinct
+phrase if another assistant listens for “Hey Glassly”.
+
+On G2 with Glassly firmware, a temporary [display strip](https://docs.glasslyos.com/app-devs/core-concepts/display/surfaces/)
+can show live speech and automatically paged replies alongside another
+app. Say **“Cancel”** to dismiss dictation. Gestures stay with the other app.
+The strip closes after the last page. Stock G2 lacks shared strips. If
+another app owns the screen, open Even Dot to read the reply on the phone
+or tap **Show on glasses** once the screen is available.
+
+![Temporary reply strip on G2 with Glassly firmware](docs/glasses-background.png)
+
+### How listening works
+
+- **Automatic** uses “Hey” and the agent’s name from the bridge. It falls
+  back to **Hey Dot**. In **Voice settings**, you can change the name, the
+  phrase or both. The name also labels the chat. A custom phrase stays
+  fixed if the agent’s name changes.
+- **Custom and automatic phrases** use continuous transcription while
+  listening. The miniapp matches whole words at the start of the transcript.
+  Your [Glassly transcription setting](https://docs.glasslyos.com/app-devs/core-concepts/microphone/speech-to-text/)
+  determines whether that can use cloud audio processing and transcription
+  minutes. **On-device transcription only** requires a downloaded local
+  speech model. It applies to this miniapp’s listener.
+- **Hey Glassly** uses the phone’s [local wake detector](https://docs.glasslyos.com/app-devs/core-concepts/microphone/wake-word/)
+  when available. Transcription starts after detection. Speak your
+  question when you see the listening panel.
+- You can say the phrase alone and then ask a question. A tap or
+  **“Cancel”** dismisses capture. It also times out after 15 seconds without
+  speech updates. The bridge receives the final question as text. Audio,
+  unrelated speech, partial transcripts and local chat history stay out of
+  the bridge request.
+- **Pause** switches off Even Dot’s microphone subscription and persists
+  across restarts. Typing and late replies still work. Stopping the
+  miniapp explicitly also stops its background work.
+
+## Reading a conversation
+
+![Transcription floating above the existing chat](docs/glasses-transcribing.png)
+
+On G2 with Glassly firmware, your messages and the agent’s replies sit at
+the same depth. They move back together and dim as the mic comes forward.
+Canceling returns to the page you were reading, or closes the panel if
+you started from idle. Stock G2 keeps recent messages above a flat capture panel. See
+[Glassly display capabilities](https://docs.glasslyos.com/app-devs/core-concepts/display/layouts/).
+
+![The same conversation on stock G2](docs/glasses-stock.png)
+
+- **Waiting for reply** changes to **Responding** when the bridge receives
+  activity from your agent. Complete messages appear as they arrive.
+- Double checks below your question mean an answer arrived. They disappear
+  when a reply needs that space. The bridge has no separate read event.
+- Emoji use the phone’s native font and local [Noto Emoji](https://github.com/googlefonts/noto-emoji)
+  artwork on the lenses. The monochrome display uses the base glyph for skin
+  tone variants. When an image is unavailable, the glasses show a text label.
+  The controls use [Phosphor Bold](https://github.com/phosphor-icons/core).
+  The installer includes the artwork and its license notices.
+- Short replies share the screen. A new long reply opens at its first line
+  and advances automatically. Tap to hold or resume. Swipe up or down to
+  review pages. Tap on the last page to dismiss. **Show on glasses** replays
+  the latest exchange.
+- The glasses mark links by name in brackets. Tap an underlined name on the
+  phone to open it. A bare web address uses the host as its label. Read
+  interactive cards and approvals in ChatGPT.
+- The phone keeps the latest exchange and up to five earlier exchanges
+  in memory. **Settings → Clear chat on this phone** clears the local
+  conversation. **Disconnect this phone → Forget bridge** also removes the
+  saved connection. Neither changes your ChatGPT conversation.
+
+<img src="docs/phone-chat.png" width="300" alt="A phone conversation with three replies, a named link, the mic control and the message box">
+
+### Replies and compatibility
+
+Use the bridge from this checkout for automatic name discovery, activity,
+formatted links and exact message boundaries. The miniapp checks for late
+messages and edits every two seconds during a burst, then slows down after
+45 quiet seconds. It retries temporary read failures and checks again on
+reconnect. Checks stop after ten minutes, on a new question or when you
+clear the chat. Each check is scoped to the original question so it cannot
+collect another client’s replies.
+
+**Check replies** or **“Hey Mira, check Mira replies”** checks the latest
+question without resending it. **Check Dot replies** is also understood.
+The bridge keeps the check available for ten minutes after an answer or an
+acknowledged timeout. For uncertain delivery, check ChatGPT before repeating
+a question. See [recovery](../README.md#dot-replies-and-recovery).
+
+Older bridges return plain completion text. The app uses blank lines as
+message boundaries, offers manual reply checks and lets you set the agent
+name. Link destinations stripped by the older bridge cannot be reopened.
+After updating the bridge, tap **Save settings** to refresh discovery.
+
+## Build and test
+
+With Bun and `zip` installed, run these commands from this directory.
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run typecheck
+bun test
+bun run pack
+```
+
+The Glassly CLI writes `build/dev.karilaa.evendot-1.1.2.gls`. Packing
+builds a production bundle locally. It does not publish a release.
+The automated tests use synthetic data and no live account.
+
+Use `bun run sim --device g2-cfw` or `bun run sim --device g2` to try the
+[Glassly simulator](https://docs.glasslyos.com/app-devs/getting-started/simulator/).
+In a second terminal, `bun run sim screen` prints the current frame.
+After connecting a **test bridge**, `bun run sim say --interim 'Hey Mira, when'`
+previews speech. A final `bun run sim say 'Hey Mira, when is moonrise?'`
+sends a real request to the configured bridge. For the native detector,
+use `bun run sim wake` before speaking the question. The example screens above
+use a simulated agent and conversation.

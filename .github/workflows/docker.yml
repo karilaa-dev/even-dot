@@ -3,6 +3,16 @@ name: Docker
 on:
   push:
     branches: [main]
+    # Only changes to the bridge image inputs publish a new container.
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'package.blood'
+      - 'package.lock'
+      - 'src/**'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'licenses/**'
   workflow_dispatch:
 
 permissions:

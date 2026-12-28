@@ -1,0 +1,42 @@
+{
+  "$schema": "./node_modules/@glassly/miniapp-cli/schema/miniapp.schema.json",
+  "packageName": "dev.karilaa.evendot",
+  "version": "1.1.2",
+  "name": "Even Dot",
+  "description": "Ask your ChatGPT Dot by voice through a private even-dot bridge. Choose a wake phrase and read replies on your glasses or phone.",
+  "tagline": "Say a phrase to talk to your Dot",
+  "icon": "icon.png",
+  "type": "standard",
+  "alwaysOn": true,
+  "startScreen": false,
+  "sdkVersion": "0.5.9",
+  "minHostVersion": "0.5.9",
+  "entry": {
+    "background": "background/index.js",
+    "ui": "ui/index.html"
+  },
+  "permissions": [
+    {
+      "type": "MICROPHONE",
+      "required": false,
+      "description": "Listen for your phrase even while another app is open. Pause voice in Even Dot at any time."
+    },
+    {
+      "type": "DISPLAY_SURFACES",
+      "required": false,
+      "description": "Show a temporary strip for dictation and replies alongside other apps on supported glasses."
+    }
+  ],
+  "hardwareRequirements": [
+    {
+      "type": "MICROPHONE",
+      "level": "REQUIRED",
+      "description": "Hear your wake phrase and question."
+    },
+    {
+      "type": "DISPLAY",
+      "level": "OPTIONAL",
+      "description": "Show your agent’s replies on the glasses. You can also read them on the phone."
+    }
+  ]
+}

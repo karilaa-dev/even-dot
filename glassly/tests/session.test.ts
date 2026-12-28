@@ -1,0 +1,279 @@
+import {afterEach, beforeEach, expect, spyOn, test, vi} from "bun:test"
+import type {MiniappLaunchSource as Source, MiniappSession, RenderElement, TranscriptionData} from "@glassly/miniapp/background"
+import manifest from "../miniapp.json"
+import {startEvenDot} from "../src/background/app"
+import type {Connection} from "../src/background/bridge"
+import type {Channels, State} from "../src/shared/channels"
+
+const url = "https://dot.test/v1"
+const token = "test".repeat(10)
+const settings = {url, token, phrase: "", localOnly: false}
+const turn = "a".repeat(64)
+const models = () => Response.json({
+  data: [{id: "openclaw", model_spec: {name: "ChatGPT Dot"}}], even_dot: {name: "Mira", activity: true},
+})
+const batch = (index: number, text: string, handle = turn) => Response.json({
+  choices: [{message: {content: text}}], even_dot: {turn: handle, name: "Mira", messages: [{index, text}]},
+})
+
+beforeEach(() => { vi.useFakeTimers() })
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+// A glasses launch can run without the phone page ever opening.
+async function launch({permission = true, background = false, saved, source = "phone"}: {
+  permission?: boolean; background?: boolean; saved?: Connection; source?: Source
+} = {}) {
+  let hear: ((data: TranscriptionData) => void) | undefined
+  let subscriptions = 0
+  let ready!: () => Promise<void>
+  let relaunch!: (source: Source) => void
+  let open!: () => void
+  let access!: () => void
+  const disconnects: (() => void)[] = []
+  const pauses: (() => void)[] = [], resumes: (() => void)[] = []
+  const frames: string[] = []
+  const opened: string[] = []
+  const handlers: Record<string, (data: unknown) => unknown> = {}
+  const handle = (key: string, fn: (data: unknown) => unknown) => { handlers[key] = fn }
+  const session = {
+    launchSource: source,
+    visibility: background ? "background" : "foreground",
+    paused: false,
+    capabilities: {modelName: "Even Realities G2", display: {
+      width: 576, height: 288, canPosition: true, shapes: ["rect"], animation: true, depth: true, maxTextElements: 120,
+    }},
+    display: {
+      async render(elements: RenderElement[]) {
+        frames.push(elements.flatMap(el => el.type === "text" ? [el.text] : []).join("\n"))
+        return {status: "displayed"}
+      },
+      async requestSurface() { frames.push("requested strip"); return {status: "denied"} },
+    },
+    input: {onSemantic() {}},
+    wakeWord: {isAvailable: false},
+    transcription: {
+      hasPermission: permission,
+      on(listener: typeof hear) {
+        subscriptions++
+        hear = listener
+        return () => { hear = undefined }
+      },
+    },
+    secrets: {
+      get: async () => saved,
+      set: async (_: string, value: Connection) => { saved = structuredClone(value) },
+      delete: async () => { saved = undefined },
+    },
+    permissions: {onUpdate(callback: typeof access) { access = callback }},
+    system: {openUrl(target: string) { opened.push(target) }},
+    ui: {onOpen(cb: () => void) { open = cb }, handle, on: handle, send() {}},
+    onLaunch(cb: typeof relaunch) { relaunch = cb },
+    on(_: string, callback: typeof ready) { ready = callback },
+    onBeforeDisconnect(cb: () => void) { disconnects.push(cb) },
+    onPause(cb: () => void) { pauses.push(cb) },
+    onResume(cb: () => void) { resumes.push(cb) },
+    onCapabilitiesChange() {},
+  }
+  startEvenDot(session as unknown as MiniappSession<Channels>)
+  await ready()
+  if (source === "phone") open()
+  flush()
+  expect(frames).toEqual([])
+  if (source === "phone" && !saved) expect(await handlers.connect(settings)).toBeNull()
+  return {
+    saved: () => saved, opened, frames, disconnect: () => disconnects.forEach(cb => cb()),
+    reopen(source: Source) {
+      session.launchSource = source
+      relaunch(source)
+      if (source === "phone") open()
+    },
+    subscriptions: () => subscriptions,
+    read: () => handlers.read({}) as State,
+    say: (text: string, isFinal = true) => hear?.({text, isFinal}),
+    send: (text: string) => handlers.send({text}),
+    event: (name: keyof Channels, data = {}) => handlers[name](data),
+    allow: (grant: boolean) => { session.transcription.hasPermission = grant; access() },
+    disconnectGlasses: () => { session.paused = true; pauses.forEach(cb => cb()) },
+    reconnectGlasses: () => { session.paused = false; resumes.forEach(cb => cb()) },
+  }
+}
+
+test("Glassly skips the start screen and keeps the listener running by default", () => {
+  expect(manifest).toMatchObject({alwaysOn: true, startScreen: false})
+})
+
+test("phone setup and permission feedback stay on the phone", async () => {
+  spyOn(globalThis, "fetch").mockResolvedValueOnce(models())
+  const p = await launch({permission: false})
+  flush(1000)
+  expect(p.read().error).toContain("microphone")
+  p.allow(true)
+  await p.event("listen", {enabled: false})
+  await p.event("listen", {enabled: true})
+  expect(p.read().active).toBeTrue()
+  flush(10000)
+  expect(p.frames).toEqual([])
+  p.disconnect()
+})
+
+test.each(["phone", "glasses"] as const)("a %s launch waits silently and rearms after cancel or timeout", async source => {
+  const p = await launch({source, saved: {...settings, detected: "Mira", enabled: true}})
+  expect(p.read()).toMatchObject({active: true, phase: "idle"})
+  p.reopen("glasses")
+  expect(p.subscriptions()).toBe(1)
+  p.disconnectGlasses()
+  p.reconnectGlasses()
+  p.reopen(source)
+  p.say("Unrelated conversation.")
+  flush(60000)
+  expect(p.frames).toEqual([])
+  p.say("Hey Mira")
+  flush(500)
+  expect(p.frames.at(-1)).toContain("Listening")
+  p.say("What's next", false)
+  flush(500)
+  p.reopen("glasses")
+  flush(500)
+  expect(p.frames.at(-1)).toContain("What's next")
+  p.say("Cancel")
+  flush(500)
+  expect(p.frames.at(-1)).toBe("")
+  p.say("Hey Mira")
+  flush(500)
+  expect(p.frames.at(-1)).toContain("Listening")
+  flush(16000)
+  expect(p.frames.at(-1)).toBe("")
+  expect(p.read()).toMatchObject({active: true, phase: "idle"})
+  p.disconnect()
+})
+
+test("glasses launch respects paused listening, missing permission and incomplete setup", async () => {
+  const source = "glasses"
+  for (const options of [{}, {saved: {...settings, enabled: false}}, {saved: {...settings, enabled: true}, permission: false}]) {
+    const p = await launch({...options, source})
+    p.reopen(source)
+    p.say("Hey Dot")
+    flush(10000)
+    expect(p.subscriptions()).toBe(0)
+    expect(p.frames).toEqual([])
+    p.disconnect()
+  }
+})
+
+test("selecting Even Dot from the glasses hides the old chat and still receives later replies", async () => {
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(batch(0, "First"))
+    .mockResolvedValueOnce(batch(1, "Second"))
+  const p = await launch({source: "glasses", saved: {...settings, enabled: true}})
+  p.say("Hey Dot, what is new?")
+  flush(500)
+  expect(p.frames.at(-1)).toContain("First")
+  p.reopen("glasses")
+  flush(500)
+  expect(p.frames.at(-1)).toBe("")
+  expect(p.read().messages[0].text).toBe("First")
+  expect(p.read().active).toBeTrue()
+  flush(1700)
+  expect(p.frames.at(-1)).toContain("Second")
+  expect(fetch).toHaveBeenCalledTimes(2)
+  p.disconnect()
+})
+
+test("voice works while another app is open and reconnect checks for the second message", async () => {
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(models())
+    .mockResolvedValueOnce(batch(0, "First"))
+    .mockResolvedValueOnce(batch(1, "Second 👩🏽‍💻"))
+  const p = await launch({background: true})
+  p.say("Hey Mira, anything new?")
+  flush()
+  expect(p.read().follow).toBe("watching")
+  p.disconnectGlasses()
+  vi.advanceTimersByTime(70000)
+  expect(fetch).toHaveBeenCalledTimes(2)
+  p.reconnectGlasses()
+  flush()
+  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(fetch.mock.calls[2][1]?.headers).toMatchObject({"X-Even-Dot-Turn": turn})
+  expect(p.read().messages.map(m => m.text)).toEqual(["First", "Second 👩🏽‍💻"])
+  expect(p.read().active).toBeTrue()
+  p.event("clear")
+  vi.advanceTimersByTime(60000)
+  expect(fetch).toHaveBeenCalledTimes(3)
+  p.disconnect()
+})
+
+function flush(ms = 1) {
+  // Run the SDK's queued Promise callbacks even when cancellation cleared
+  // the last timer before fake time advances.
+  setTimeout(() => {}, 0)
+  vi.advanceTimersByTime(ms)
+}
+
+test("voice forwards only a final question, the UI gets labels and a tap opens the original link", async () => {
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(models())
+    .mockResolvedValueOnce(batch(0, "Try [the map](https://example.test/sky?q=private)."))
+    .mockResolvedValueOnce(batch(1, "Look east."))
+  const p = await launch()
+  expect(p.read().agent).toBe("Mira")
+  p.say("Some background conversation.")
+  p.say("Hey Mira")
+  p.say("Where should I", false)
+  expect(p.read()).toMatchObject({phase: "transcribing", live: "Where should I"})
+  expect(fetch).toHaveBeenCalledTimes(1)
+  p.say("Where should I look?")
+  flush()
+  expect(p.read().messages[0].text).toBe("Try the map.")
+  expect(JSON.parse(String(fetch.mock.calls[1][1]?.body)).messages).toEqual([{role: "user", content: "Where should I look?"}])
+  expect(p.opened).toEqual([])
+  const {id} = p.read()
+  p.event("link", {id, index: 0, part: 1})
+  expect(p.opened).toEqual(["https://example.test/sky?q=private"])
+  await p.event("listen", {enabled: false})
+  vi.advanceTimersByTime(2000)
+  expect(p.read().active).toBeFalse()
+  expect(p.read().messages.map(m => m.text)).toEqual(["Try the map.", "Look east."])
+  for (const secret of [token, turn, "example.test", "private"]) expect(JSON.stringify(p.read())).not.toContain(secret)
+  p.event("clear")
+  p.event("link", {id, index: 0, part: 1})
+  expect(p.opened).toHaveLength(1)
+  expect(p.saved()?.enabled).toBeFalse()
+  await p.event("forget")
+  expect(p.saved()).toBeUndefined()
+  p.disconnect()
+})
+
+test("a new typed question keeps late replies in the correct exchange, even with no mic permission", async () => {
+  let finish!: (value: Response) => void
+  const fetch = spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(models())
+    .mockResolvedValueOnce(batch(0, "First"))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(batch(0, "Second", "b".repeat(64)))
+  const p = await launch({permission: false})
+  expect(p.read()).toMatchObject({micAllowed: false, active: false})
+  expect(p.send("Question one")).toBeTrue()
+  flush()
+  vi.advanceTimersByTime(2100)
+  expect(p.send("Question two")).toBeTrue()
+  expect(p.send("Another")).toBeFalse()
+  expect(fetch).toHaveBeenCalledTimes(3)
+  finish(batch(1, "Late"))
+  flush()
+  expect(fetch).toHaveBeenCalledTimes(4)
+  expect(p.read().history[0].messages.map(m => m.text)).toEqual(["First", "Late"])
+  expect(p.read().messages.map(m => m.text)).toEqual(["Second"])
+  p.allow(true)
+  expect(p.read().active).toBeTrue()
+  p.say("Hey Mira")
+  p.allow(false)
+  p.say("This must be ignored.")
+  expect(p.read()).toMatchObject({phase: "idle", active: false})
+  p.disconnect()
+  vi.advanceTimersByTime(60000)
+  expect(fetch).toHaveBeenCalledTimes(4)
+})

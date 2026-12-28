@@ -1,55 +1,45 @@
-# even-dot
+# Even Dot
 
-Talk to your **existing ChatGPT Dot** from Even Realities G2 using
-[Faceclaw’s built-in assistant](https://github.com/jimrandomh/faceclaw#openai-compatible-assistant-providers-venice--open-webui)
-or the [stock Even AI Custom Agent](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide).
-Both use the same private conversation, Dot memory and Dot tools. Every
-chat request goes through Dot messaging. Your Dot controls which model it uses.
+Talk to your existing ChatGPT Dot from Even Realities G2 glasses.
+Your agent keeps its conversation, memory and tools in ChatGPT.
 
-Faceclaw handles voice input, display and the assistant session. The bridge
-accepts text only. Codex provides device sign-in and renewal. This unofficial
-integration uses private ChatGPT endpoints that can change or block access.
+**[Download Even Dot 1.1.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.1.2/dev.karilaa.evendot-1.1.2.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
 
-## Connect Faceclaw
+This repository contains two components.
+
+- The **[Glassly miniapp](glassly/)** listens for your wake phrase, uses
+  Glassly transcription and displays the conversation on your glasses and phone.
+- The **[self-hosted bridge](src/)** connects to your paired Dot. It receives
+  text and returns replies and activity updates. Run it on a private server
+  using [Docker](#docker) or [native Linux](#native-linux).
+
+The `.gls` installer contains only the miniapp. If you already have a bridge,
+reuse its HTTPS URL and connection token. This unofficial integration uses
+private ChatGPT endpoints that can change or block access.
+
+## Connect Glassly
 
 1. Set up [private web login](#private-web-login) or
-   [manual credentials](#unraid-with-existing-credentials). Existing connection
-   tokens still work for chat. Keep the bridge on private HTTPS and
-   protect any exported Faceclaw settings.
-2. In **Settings → Assistant**, select **On-phone** for **Assistant backend**
-   and **OpenAI-compatible** for **Assistant model**. The separate Bridge host,
-   port and token fields are unused in this mode.
+   [manual credentials](#unraid-with-existing-credentials). Keep your existing
+   connection token if you already have one.
+2. [Install Even Dot in Glassly](glassly/README.md#install-and-connect). Enter
+   the private HTTPS bridge URL and connection token. Tap **Connect & listen**.
+   This verifies the connection without messaging your agent.
+3. Open Even Dot from your glasses or phone. When listening is enabled,
+   the glasses stay clear until you say your wake phrase. The default is
+   **Hey** followed by the paired agent’s name, with **Hey Dot** as a fallback.
+   You can also type. Short replies appear together. Longer answers advance
+   on their own, and tapping a link label on the phone opens its destination.
 
-   | Setting | Value |
-   | --- | --- |
-   | Compatible API URL | `https://<your-private-host>/v1` |
-   | Compatible API key | Bridge connection token, without the `Bearer` prefix |
-   | Compatible model ID | `openclaw` |
-
-3. Select **Discover models → ChatGPT Dot**. Faceclaw requires a model ID.
-   The bridge uses `openclaw` as an alias for your paired Dot. Discovery
-   checks the key without sending a message. Say **“Hey Even”** and ask a
-   question, or say **“Check Dot replies”** to check for late answers.
-4. For voice input, enter your OpenAI API key in **Settings → API Keys →
-   OpenAI key**. Then select **Settings → Voice → Transcription Provider →
-   OpenAI (Whisper)**. Keep the bridge connection token in Assistant settings.
-
-[Faceclaw streams audio directly to OpenAI](https://github.com/jimrandomh/faceclaw/blob/defc94be4c98443384bbaf45c537b596be56f77c/app/native/openai-stt.ts).
-OpenAI bills API usage separately from ChatGPT. The bridge receives the
-transcribed question as text. It needs no audio uploads or OpenAI API key.
-
-**What reaches Dot.** For regular questions, the bridge sends the latest
-user text. It discards Faceclaw’s system prompt, history, device context,
-tool catalog and tool results. For Calculator’s spoken rewrite and Translate,
-it adds a short task instruction to Faceclaw’s request. Translate may include
-earlier speech in that request. These appear as messages in your Dot conversation,
-so they share its response time and one-question-at-a-time limit.
-
-Dot can use its own tools. Its messaging interface has no structured way to
-invoke Faceclaw’s phone tools. The bridge advertises function calling as
-disabled and treats Dot replies as display text. Handle Dot approvals and
-interactive cards in ChatGPT. The former Even Hub plugin, raw audio endpoint
-and reply polling endpoint have been removed.
+Keep **Always On** enabled for Even Dot to hear your phrase while other
+apps are open. On G2 with Glassly firmware, allow display surfaces to see
+replies alongside those apps. **Pause** stops Even Dot’s voice listener.
+Glassly uses your selected [transcription source](https://docs.glasslyos.com/app-devs/core-concepts/microphone/speech-to-text/).
+Custom phrases use continuous transcription while listening. Choose the
+[local Hey Glassly detector](https://docs.glasslyos.com/app-devs/core-concepts/microphone/wake-word/)
+to start transcription only after a wake. Only the final question goes to the
+bridge. See the [miniapp guide](glassly/README.md) for privacy, controls and
+compatibility with older bridge versions.
 
 ## Private web login
 
@@ -68,10 +58,8 @@ Dot endpoints. Only use a server you trust with broader account access.
 3. Return to the tab. Once the server verifies your Dot, select **Create
    connection token**. Select and copy it immediately. The page shows it once.
    Replacing it invalidates the old token.
-4. [Connect Faceclaw](#connect-faceclaw) using the API URL and token.
-   For **Even AI → Settings → Agent configuration → Custom agent**, use a
-   unique name, the full Chat Completions URL shown under **Even AI Custom
-   agent** and the same connection token.
+4. Use the API URL and token to [connect Glassly](#connect-glassly)
+   or [another bridge client](#other-bridge-clients).
 
 ### Server configuration
 
@@ -126,13 +114,9 @@ variables unset. Existing manual configurations keep using this mode.
    In **Docker → Add Container**, select **even-dot**, check the appdata path
    and host port, then apply. Keep the container port at `8080`. Allow access
    only from a trusted private network. The service speaks plain HTTP.
-4. For [Faceclaw](#connect-faceclaw), use your private HTTPS proxy URL
-   ending in `/v1`. Mobile clients may block plain HTTP.
-   For **Even AI → Settings → Agent configuration → Custom agent**, enter a
-   unique name such as **My Assistant**, the full URL
-   `http://<UNRAID_LAN_IP>:8080/v1/chat/completions` (use your host port)
-   and only the **connection token**. Save checks the model list without
-   messaging the Dot. Select the agent and ask a question.
+4. Use your private HTTPS proxy URL ending in `/v1` and the connection
+   token to [connect Glassly](#connect-glassly). See [other bridge clients](#other-bridge-clients)
+   for Faceclaw and Even AI settings.
 
 The service verifies the selected DM and both members at startup. It saves
 renewed ChatGPT credentials and a hash of the connection token in
@@ -141,25 +125,19 @@ unencrypted. To replace credentials, stop the container, repeat setup and start 
 
 ## Dot replies and recovery
 
-The bridge returns **as soon as it finds a verified text reply**. If several
-messages are already available, it joins them in chronological order with
-blank lines. The glasses show labels for Markdown links and simple HTML
-anchors. Standalone URLs stay visible. The original Dot conversation keeps
-its links. A completed answer cannot receive later messages automatically.
+The bridge returns **as soon as it finds a verified text reply**. Glassly
+displays each message in its own bubble, keeps formatting and shows link
+names. It checks for additional messages and edits for up to ten minutes
+after a reply, even when voice is paused. Each check is scoped to the
+original question and never resends it.
 
 Say **“Check Dot replies”** to see any new or edited messages for your last
 question. The bridge checks once without sending a message to Dot. You can
 repeat the check for 10 minutes after the first reply or an acknowledged
 send that timed out. A new question, restart, sign-in or token change
-clears the previous check. Faceclaw and Even AI share the same record of seen
-replies. The bridge keeps only message IDs, timestamps and text hashes in
-memory for this feature.
-
-If ChatGPT sends phone notifications for your Dot, the stock Even App can
-[mirror them to G2](https://support.evenrealities.com/hc/en-us/articles/14274501482639-Notifications).
-In Even App, enable **Settings → Notifications → Glasses**, then select
-**ChatGPT** under **Sources → Mobile apps**. This can show other ChatGPT
-notifications and duplicate the first reply.
+clears the previous check. All clients share the same record of seen
+replies. The bridge keeps message IDs, timestamps, text hashes and an opaque
+turn handle in memory for this feature.
 
 Only one Dot question or check can be active. The bridge sends
 a question once, then reads after the acknowledged message ID. A persistent
@@ -185,12 +163,58 @@ clients receive HTTP 409, 504 or 502 respectively. If a send was
 acknowledged, you can use **Check Dot replies** during the wait. Without
 an acknowledgement, check the conversation in ChatGPT.
 
+## Other bridge clients
+
+The same bridge works with Faceclaw and Even AI. These clients receive
+plain text with blank lines between messages. Use **Check Dot replies**
+for late answers. All clients share the paired Dot conversation.
+
+### Connect Faceclaw
+
+In [Faceclaw](https://github.com/jimrandomh/faceclaw#openai-compatible-assistant-providers-venice--open-webui),
+choose **Settings → Assistant → On-phone → OpenAI-compatible** and use
+the following settings. Protect any settings export containing your key.
+
+| Setting | Value |
+| --- | --- |
+| Compatible API URL | `https://<your-private-host>/v1` |
+| Compatible API key | Bridge connection token, without the `Bearer` prefix |
+| Compatible model ID | `openclaw` |
+
+Select **Discover models → ChatGPT Dot**. For Whisper transcription,
+configure your OpenAI API key in Faceclaw's **API Keys** settings and
+select **Voice → Transcription Provider → OpenAI (Whisper)**.
+[Faceclaw sends audio to OpenAI](https://github.com/jimrandomh/faceclaw/blob/defc94be4c98443384bbaf45c537b596be56f77c/app/native/openai-stt.ts).
+This may incur separate API charges.
+
+The bridge passes the latest user text to Dot and discards the system prompt,
+chat history, device context, tool catalog and tool results. Calculator
+and Translate requests include brief task instructions. Translate can include
+earlier speech. Dot can use its own tools but cannot invoke Faceclaw’s phone tools.
+
+### Even AI Custom Agent
+
+In [Even AI](https://support.evenrealities.com/hc/en-us/articles/18505639031055-Custom-Agent-Setup-Guide),
+open **Settings → Agent configuration → Custom agent**. Enter a unique
+name, the full URL ending in `/v1/chat/completions` and the connection
+token. Saving checks the model list without messaging Dot.
+
+If ChatGPT sends phone notifications for your Dot, the stock Even App can
+[mirror them to G2](https://support.evenrealities.com/hc/en-us/articles/14274501482639-Notifications).
+In Even App, enable **Settings → Notifications → Glasses**, then select
+**ChatGPT** under **Sources → Mobile apps**. This can show other ChatGPT
+notifications and duplicate the first reply.
+
 ## Bridge API
 
 All routes require `Authorization: Bearer <connection-token>`.
 
 - `GET /v1/models` lists **ChatGPT Dot** with ID `openclaw` and function
   calling disabled.
+- `GET /v1/activity` returns `{"responding":true}` only during an active
+  request with a recent responding signal from the verified agent in the
+  paired room. Otherwise it returns `{"responding":false}`. The signal
+  expires after ten seconds. This route reads memory and never contacts Dot.
 - `POST /v1/chat/completions` accepts model `openclaw`, optional
   `x-openclaw-agent-id: main` and up to 512 KiB of JSON including history
   and tool definitions. The user text limit is 64 KiB. Content can be a
@@ -209,9 +233,26 @@ before the stream opens. A failure during an open stream can return an
 Omit `stream` or set it to `false` for Even AI’s JSON response in
 `choices[0].message.content`.
 
+### Glassly message format
+
+Add `X-Even-Dot-Format: messages` to model discovery to receive
+`even_dot.name` (empty if unavailable) and `even_dot.activity` (support for
+the activity endpoint). The same header on a non-streaming chat request
+keeps the usual completion text and adds a top-level `even_dot` object.
+It contains the agent `name`, an opaque `turn` handle and a `messages` array.
+Each message has a stable zero-based `index` and the original Markdown
+`text`. Replace a message at an existing index when an edit arrives.
+
+For a follow-up, send the same format header, the reserved user text
+`Check Dot replies` and `X-Even-Dot-Turn` set to the returned handle.
+An empty array means there are no updates. An empty handle means that the
+turn expired or changed. A mismatched handle never consumes another
+question’s replies. The handle is accepted only for structured checks.
+
 ## Building and testing
 
-The application and its tests use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
+The [Glassly miniapp](glassly/README.md#build-and-test) builds separately with Bun.
+The bridge and its tests use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 [package.blood](package.blood) selects the toolchain and [package.lock](package.lock)
 pins the matching HTTP and HTML packages. The supported targets are 64-bit Linux
 on x86-64 and ARM64 with glibc.
