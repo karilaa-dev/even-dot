@@ -77,7 +77,7 @@ function Composer({state}: {state: State}) {
   const transcript = useRef<HTMLDivElement>(null)
   const busy = sending || saving
   const capture = phase === "listening" || phase === "transcribing"
-  const phrase = wakePhrase(state.settings?.phrase ?? "", agent)
+  const phrase = wakePhrase(state.settings?.phrase ?? "", agent, state.nativeAvailable)
   const mic = away ? "Glasses disconnected" : !enabled ? "Voice paused" :
     capture ? live ? "Transcribing…" : "Listening…" : !active ? "Voice unavailable" :
       state.question || state.messages.length ? "Listening for “" + phrase + "”" : "Voice on"
@@ -141,7 +141,7 @@ export function Chat({state, hidden}: {state: State; hidden: boolean}) {
   const empty = !question && !messages.length && !notice && !history.length && !queue.length && !request
   const pending = !!request
   const capture = phase === "listening" || phase === "transcribing"
-  const phrase = wakePhrase(state.settings?.phrase ?? "", agent)
+  const phrase = wakePhrase(state.settings?.phrase ?? "", agent, state.nativeAvailable)
   const status = request === "asking" || state.awaiting ? state.responding ? agent + " is responding" : "Waiting for " + agent :
     request === "checking" ? "Checking replies" : ""
 

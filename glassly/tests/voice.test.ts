@@ -30,6 +30,7 @@ function mic(phrase = "Hey Dot", localOnly = false) {
   }, {url: "https://dot.test/v1", phrase, localOnly}, text => previews.push(text), text => questions.push(text))
   return {
     ...voice, previews, questions, routes,
+    handler: () => onSpeech,
     say: (text: string, details: Partial<TranscriptionData> = {}) => onSpeech?.({text, isFinal: true, ...details}),
     interim: (text: string) => onSpeech?.({text, isFinal: false}),
     wake: () => onWake?.({phrase: "hey glassly", confidence: 0.92, timestamp: Date.now()}),
@@ -61,8 +62,13 @@ test("custom recognition ignores ambient speech, shows only the question and sub
   expect(m.previews).toEqual(["", "what time"])
   expect(m.questions).toEqual([])
   m.say("Hey, Dot. What time is it?", {isUser: true})
-  m.say("Hey Dot again")
+  m.say("again")
   expect(m.questions).toEqual(["What time is it?"])
+  expect(m.subscriptions()).toEqual([false, true])
+  m.say("Hey Dot again")
+  expect(m.questions).toEqual(["What time is it?", "again"])
+  expect(m.routes).toEqual([false])
+  m.stop()
   expect(m.subscriptions()).toEqual([false, false])
   expect(vi.getTimerCount()).toBe(0)
 })
@@ -132,7 +138,72 @@ test("native wake subscribes only after detection, waits for local STT and relea
   m.say("Why is the sky blue?")
   expect(m.previews).toEqual(["", null, "", "Why is"])
   expect(m.questions).toEqual(["Why is the sky blue?"])
+  expect(m.subscriptions()).toEqual([true, false])
+  m.stop()
   expect(m.subscriptions()).toEqual([false, false])
+})
+
+test("retrying a quiet native wake extends the window and stale callbacks cannot end a new question", () => {
+  const m = mic("Hey Glassly")
+  m.wake()
+  const stale = m.handler()!
+  m.cancel()
+  vi.advanceTimersByTime(2500)
+  m.wake()
+  stale({text: "stale", isFinal: true})
+  vi.advanceTimersByTime(LISTEN_MS - 100)
+  m.wake()
+  vi.advanceTimersByTime(500)
+  expect(m.routes).toEqual([false, false])
+  m.say("A new question")
+  expect(m.questions).toEqual(["A new question"])
+  expect(m.subscriptions()).toEqual([true, false])
+  m.stop()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+test("Listening precedes the native subscription even if it immediately returns buffered speech", () => {
+  let wake!: (data: WakeWordData) => void
+  const events: (string | null)[] = []
+  const voice = listen({
+    wakeWord: {on(cb) { wake = cb; return () => events.push("off") }},
+    transcription: {on(cb) {
+      events.push("subscribe")
+      cb({text: "First words", isFinal: true})
+      return () => events.push("unsubscribe")
+    }},
+  }, {phrase: "Hey Glassly", localOnly: false, url: "https://dot.test/v1"},
+  text => events.push(text), text => events.push(text))
+  expect(events).toBeEmpty()
+  wake({timestamp: Date.now(), confidence: 0.95, phrase: "hey glassly"})
+  expect(events).toEqual(["", "subscribe", "First words", "unsubscribe"])
+  voice.stop()
+  expect(events.at(-1)).toBe("off")
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+test("a failed transcription start reports the failure and leaves the next wake usable", () => {
+  let wake!: (data: WakeWordData) => void
+  let tries = 0
+  const errors: string[] = []
+  const questions: string[] = []
+  const voice = listen({
+    wakeWord: {on(cb) { wake = cb; return () => {} }},
+    transcription: {on(cb) {
+      if (++tries === 1) throw new Error("internal host error")
+      cb({text: "Try again", isFinal: true})
+      return () => {}
+    }},
+  }, {phrase: "Hey Glassly", localOnly: true, url: "https://dot.test/v1"},
+  () => {}, text => questions.push(text), message => errors.push(message))
+  wake({timestamp: Date.now(), confidence: 1, phrase: "hey glassly"})
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toContain("transcription")
+  expect(vi.getTimerCount()).toBe(0)
+  vi.advanceTimersByTime(2500)
+  wake({timestamp: Date.now(), confidence: 1, phrase: "hey glassly"})
+  expect(questions).toEqual(["Try again"])
+  voice.stop()
 })
 
 test("an explicit standalone wake works even if the canceled question never finalized", () => {

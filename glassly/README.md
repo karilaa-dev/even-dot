@@ -9,9 +9,9 @@ the right and each reply in its own bubble on the left.
 ## Install and connect
 
 1. Use Glassly 0.5.9 or later with miniapp support.
-   [Download Even Dot 1.2.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.2/dev.karilaa.evendot-1.2.2.gls)
-   and save the `.gls` file on your phone. You can also
-   [build it locally](#build-and-test).
+   [Download Even Dot 1.3.0 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.3.0/dev.karilaa.evendot-1.3.0.gls)
+   or [build it locally](#build-and-test)
+   and save the `.gls` file on your phone.
 2. In the Glassly phone app, open the **main Settings screen**. If **Miniapp
    developer settings** is hidden, scroll to the bottom and **tap the version
    number 10 times quickly**. Wait for “Debug mode enabled!” If needed, turn
@@ -28,8 +28,8 @@ the right and each reply in its own bubble on the left.
    `/v1`. Keep ChatGPT credentials and OpenAI API keys out of this form.
 6. Tap **Connect & listen**. This checks the model list and saves the
    connection in Glassly’s secret store without sending a chat message.
-   Say the phrase on the phone followed by your question, such as
-   **“Hey Mira, when should I watch the moonrise?”**
+   Say the phrase shown on your phone followed by your question, such as
+   **“Hey Glassly, when should I watch the moonrise?”**
 
 ### Listening in the background
 
@@ -47,8 +47,9 @@ Leave [Always On](https://docs.glasslyos.com/app-devs/core-concepts/miniapp-mani
 enabled for Even Dot in Glassly’s app switcher. It is on by default.
 Check it after an upgrade because Glassly remembers your choice.
 You can close the phone page, switch to Assist and say your usual phrase.
-There is no need to leave an empty Even Dot window open. Use a distinct
-phrase if another assistant listens for “Hey Glassly”.
+There is no need to leave an empty Even Dot window open. If Assist also
+answers “Hey Glassly”, turn off its always-listening option to use the
+phrase with Even Dot alone.
 
 If another app blocks the popup, G2 with Glassly firmware can use a temporary
 [display strip](https://docs.glasslyos.com/app-devs/core-concepts/display/surfaces/)
@@ -62,20 +63,27 @@ or tap **Show on glasses** once the screen is available.
 
 ### How listening works
 
-- **Automatic** uses “Hey” and the agent’s name from the bridge. It falls
-  back to **Hey Dot**. In **Voice settings**, you can change the name, the
-  phrase or both. The name also labels the chat. A custom phrase stays
-  fixed if the agent’s name changes.
-- **Custom and automatic phrases** use continuous transcription while
+- **Hey Glassly** uses the phone’s [local wake detector](https://docs.glasslyos.com/app-devs/core-concepts/microphone/wake-word/).
+  Even Dot waits for the phrase without transcribing. It shows
+  **Listening** and starts question transcription at detection. Ask right
+  away, even while the panel opens. Glassly buffers the first words while
+  its recognizer starts. The phone may take several seconds to return text.
+- **Automatic** (a blank phrase) selects **Hey Glassly** on supported phones
+  starting in 1.3.0. Previously saved explicit phrases remain selected.
+  On 1.2.2 or with a custom phrase, open **Settings → Use local “Hey Glassly”
+  detector → Save settings** to switch. This keeps your chosen transcription
+  provider. On phones without the detector, automatic mode uses “Hey” and
+  the agent’s name or **Hey Dot** and requires continuous transcription.
+- **Hey Even** is a custom phrase here. The [G2 firmware option](https://glasslyos.com/changelog)
+  sends the hardware wake event to Glassly Assist. Turning it on does
+  not enable hardware detection for Even Dot.
+- **Custom phrases** use continuous transcription while
   listening. The miniapp matches whole words at the start of the transcript.
   Your [Glassly transcription setting](https://docs.glasslyos.com/app-devs/core-concepts/microphone/speech-to-text/)
   determines whether that can use cloud audio processing and transcription
   minutes. **On device only** requires a downloaded local speech model.
   It applies to this miniapp’s listener. OpenRouter mode always requests
   local recognition for custom wake phrases.
-- **Hey Glassly** uses the phone’s [local wake detector](https://docs.glasslyos.com/app-devs/core-concepts/microphone/wake-word/)
-  when available. Transcription starts after detection. Speak your
-  question when you see the listening panel.
 - You can say the phrase alone and then ask a question. A tap,
   **“Cancel”** or **“Отмена”** dismisses capture. It also times out after 15 seconds without
   speech updates. The bridge receives the final question as text. Audio,
@@ -84,6 +92,13 @@ or tap **Show on glasses** once the screen is available.
 - **Pause** switches off Even Dot’s microphone subscription and persists
   across restarts. Typing and late replies still work. Stopping the
   miniapp explicitly also stops its background work.
+
+If no panel appears, check the phrase and voice status on your phone.
+Check **Always On** and microphone access in Glassly. Its voice activity
+and loudness filters can block quiet speech before it reaches the detector.
+Leave at least two seconds between wake attempts. If the phone shows
+**Listening** but the glasses stay clear, check display surface permission
+and whether another app owns the screen.
 
 ### OpenRouter streaming
 
@@ -98,9 +113,9 @@ or tap **Show on glasses** once the screen is available.
    Save settings to check model access. Saving does not send audio. Leave the
    key blank on subsequent edits to keep it. Switching to another transcription
    source and saving, or forgetting the bridge, removes it from Even Dot.
-4. Say **Hey Glassly** with the local detector selected, or use a custom
-   phrase with a downloaded on-device recognition model. For custom phrases,
-   allow offline recognition in Glassly. Wait for **Listening**, then speak.
+4. Say **Hey Glassly** and ask right away. For a custom phrase, download a
+   speech model, allow offline recognition in Glassly and wait for
+   **Listening** before asking.
    Partial text appears on the glasses. Pause to send the final question.
 
 <img src="docs/phone-scribe.png" width="300" alt="Even Dot voice settings with English and Russian selected for Scribe v3 Live">
@@ -113,9 +128,11 @@ stream and prevents submission to Dot. Audio already streamed has reached the
 transcription service. Sessions end after one question or at most 60 seconds.
 
 Scribe mode keeps a local microphone subscription ready while listening.
-With **Hey Glassly**, it uses a short buffer to recover audio delivered
-between detection and the wake callback. Only frames received after the
-wake timestamp are eligible. With a custom phrase, speech from the first
+With **Hey Glassly**, it keeps up to four seconds of audio in phone memory
+to recover speech delivered between detection and the wake callback.
+Only frames received after the wake timestamp are eligible for upload.
+Audio queues in order while Scribe connects. Canceling discards unsent audio.
+With a custom phrase, speech from the first
 listening prompt stays buffered until the phone confirms the phrase.
 
 For a custom phrase and question spoken together, Even Dot can temporarily
@@ -211,7 +228,7 @@ bun test
 bun run pack
 ```
 
-The Glassly CLI writes `build/dev.karilaa.evendot-1.2.2.gls`. Packing
+The Glassly CLI writes `build/dev.karilaa.evendot-1.3.0.gls`. Packing
 builds a production bundle locally. It does not publish a release.
 The automated tests use synthetic data and no live account.
 

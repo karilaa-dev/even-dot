@@ -12,7 +12,7 @@ function elapse(ms: number) {
   vi.advanceTimersByTime(ms)
 }
 
-function lenses(blocked = false) {
+function lenses(blocked = false, denyFirstStrip = false) {
   let frame: RenderElement[] = []
   let foreground: ((v: string) => void) | undefined
   let requested = 0, released = 0, main = 0
@@ -37,6 +37,7 @@ function lenses(blocked = false) {
         requested++
         expect(opts.edge).toBe("bottom")
         expect(opts.size).toBeLessThanOrEqual(96)
+        if (denyFirstStrip && requested === 1) return {status: "denied"}
         return {status: "granted", surface: {
           state: {visible: true, width: 576, height: opts.size, maxTextElements: 3, maxImageElements: 4},
           onChange() {},
@@ -127,13 +128,26 @@ test("a voice question shares the glasses with another app and gives the strip b
 test("blocked main display falls back to a strip, which closes on cancellation", () => {
   const lens = lenses(true)
   lens.capture("")
-  elapse(900)
+  elapse(1)
   expect(lens.read()).toContain("Listening")
   lens.cancelCapture()
   elapse(400)
   expect(lens.totals()).toEqual({requested: 1, released: 1, main: 1})
   lens.disconnect()
   expect(vi.getTimerCount()).toBe(0)
+})
+
+test("the first words get another display attempt if the wake strip was unavailable", () => {
+  const lens = lenses(true, true)
+  lens.capture("")
+  elapse(1)
+  expect(lens.totals().requested).toBe(1)
+  expect(lens.read()).toBe("")
+  lens.capture("Did you hear me?")
+  elapse(300)
+  expect(lens.read()).toContain("Did you hear me?")
+  expect(lens.totals().requested).toBe(2)
+  lens.disconnect()
 })
 
 test("a relaunch releases the reply strip without opening chat until explicit replay", () => {

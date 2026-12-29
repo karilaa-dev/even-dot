@@ -12,7 +12,7 @@ const SECRET = "bridge"
 export function startEvenDot(session: MiniappSession<Channels>) {
   let connection: Connection | null = null
   const agent = () => connection?.name || connection?.detected || "Dot"
-  const phrase = () => wakePhrase(connection?.phrase ?? "", agent())
+  const phrase = () => wakePhrase(connection?.phrase ?? "", agent(), session.wakeWord.isAvailable)
   const display = glassesDisplay(session, agent)
   let voice: ReturnType<typeof listen> | undefined
   let following: ReturnType<typeof followReplies> | undefined
@@ -103,17 +103,22 @@ export function startEvenDot(session: MiniappSession<Channels>) {
       return
     }
     const {url, localOnly, scribe, openRouterKey} = connection
-    voice = listen(session, {url, phrase: phrase(), localOnly, scribe, openRouterKey}, preview, text => {
-      stopVoice()
+    const activePhrase = phrase()
+    voice = listen(session, {url, phrase: activePhrase, localOnly, scribe, openRouterKey}, preview, text => {
+      live = null
+      voiceError = ""
+      // A bridge response can change the automatic phrase during dictation.
+      if (activePhrase !== phrase()) {
+        stopVoice()
+        startVoice()
+      }
       // Suppress a repeated final that arrives just after a fast answer.
       if (text === lastVoice && Date.now() - lastVoiceAt < 2500) {
-        startVoice()
         preview(null)
         return
       }
       lastVoiceAt = Date.now()
       lastVoice = text
-      startVoice()
       if (!submit(text)) preview(null)
     }, message => {
       voiceError = message

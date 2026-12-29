@@ -1,7 +1,7 @@
 import {useEffect, useRef, useState, type FormEvent} from "react"
 import {MiniappHeader, useColorScheme, useSafeArea} from "@glassly/miniapp/react"
 import {NATIVE_PHRASE, type ScribeOptions, type SetupError, type State} from "../shared/channels"
-import {isNative, wakePhrase} from "../shared/phrase"
+import {isNative, wakePhrase, words} from "../shared/phrase"
 import {Chat} from "./Chat"
 
 function SetupForm({state, close}: {state: State; close: () => void}) {
@@ -16,7 +16,9 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
   const [visible, setVisible] = useState(false)
   const [pending, setPending] = useState(false)
   const [failure, setFailure] = useState<SetupError | null>(null)
-  const native = isNative(phrase)
+  const effectivePhrase = wakePhrase(phrase, agent, state.nativeAvailable)
+  const native = isNative(effectivePhrase)
+  const even = words(effectivePhrase).join(" ") === "hey even"
   const busy = pending || state.saving || !!state.request
 
   async function connect(event: FormEvent<HTMLFormElement>) {
@@ -30,7 +32,7 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
     try {
       const problem = await glassly.request("connect", {
         url: String(values.get("url")), token: String(values.get("token")),
-        name, phrase, localOnly: source === "local",
+        name, phrase: native ? NATIVE_PHRASE : phrase, localOnly: source === "local",
         ...(cloud && {
           scribe: {language, mixed: language === "en-ru" && values.has("mixed")},
           openRouterKey: String(values.get("openRouterKey") ?? ""),
@@ -98,21 +100,24 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
         <div>
           <label htmlFor="phrase">Wake phrase</label>
           <input {...field("phrase", "speech-hint")} type="text" dir="auto" autoComplete="off"
-            value={phrase} onChange={event => setPhrase(event.target.value)} maxLength={48} placeholder={wakePhrase("", agent)} />
+            value={phrase} onChange={event => setPhrase(event.target.value)} maxLength={48}
+            placeholder={wakePhrase("", agent, state.nativeAvailable)} />
         </div>
       </div>
       {problem("name")}{problem("phrase")}
       <p className="hint" id="speech-hint">
-        {native ? "Your phone detects “Hey Glassly” locally. Wait for Listening, then ask your question." :
-          cloud ? "Custom wake phrases need a downloaded Glassly speech model. Wait for Listening before asking." :
-          "Leave both blank for “Hey” and your agent’s name. Glassly transcribes continuously while listening."}
+        {even && "The G2’s “Hey Even” detector only wakes Assist. Even Dot treats this as a custom phrase. "}
+        {native && !state.nativeAvailable ? "The “Hey Glassly” detector is unavailable on this phone." :
+          native ? "Your phone detects “Hey Glassly” locally. Ask right away. Transcription starts at wake-up." :
+          cloud ? "Custom phrases use continuous on-device transcription. Download a Glassly speech model first." :
+          "Glassly transcribes continuously to detect this phrase."}
         {" "}Keep Always On enabled for voice in other apps.
       </p>
       {state.nativeAvailable && (
         <button type="button" className="quiet native" disabled={busy}
           onClick={() => {
             if (!native) previousPhrase.current = phrase
-            setPhrase(native ? previousPhrase.current : NATIVE_PHRASE)
+            setPhrase(native ? previousPhrase.current || wakePhrase("", agent) : NATIVE_PHRASE)
             setFailure(null)
           }}>
           Use {native ? "custom phrase" : "local “Hey Glassly” detector"}
@@ -167,12 +172,12 @@ function SetupForm({state, close}: {state: State; close: () => void}) {
       </> : <>
         {credentials}
         <details className="voice-settings">
-          <summary>Voice settings <span>{phrase || name ? wakePhrase(phrase, agent) : "Automatic"}</span></summary>
+          <summary>Voice settings <span>{native || phrase || name ? effectivePhrase : "Automatic"}</span></summary>
           {voice}
         </details>
         <p className="hint">{!state.micAllowed ? "You can type now. Allow microphone access in Glassly to use voice." :
-          cloud ? "Scribe streams your question to OpenRouter after wake-up." :
-          native ? "Say “Hey Glassly” to start transcription, even in another app." :
+          native ? "Say “Hey Glassly” to start transcription" + (cloud ? " with OpenRouter." : ", even in another app.") :
+          cloud ? "On-device transcription listens continuously. Scribe receives audio after wake-up." :
           "Glassly transcribes continuously, even in other apps, to catch " + (phrase || name ?
             "“" + wakePhrase(phrase, agent) + "”." : "“Hey” and your agent’s name.")}</p>
       </>}

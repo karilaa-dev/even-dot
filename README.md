@@ -3,7 +3,7 @@
 Talk to your existing ChatGPT Dot from Even Realities G2 glasses.
 Your agent keeps its conversation, memory and tools in ChatGPT.
 
-**[Download Even Dot 1.2.2 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.2.2/dev.karilaa.evendot-1.2.2.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
+**[Download Even Dot 1.3.0 for Glassly](https://github.com/karilaa-dev/even-dot/releases/download/glassly-v1.3.0/dev.karilaa.evendot-1.3.0.gls)** · [Install on your phone](glassly/README.md#install-and-connect) · [Set up the bridge](#private-web-login)
 
 This repository contains two components.
 
@@ -26,8 +26,9 @@ private ChatGPT endpoints that can change or block access.
    the private HTTPS bridge URL and connection token. Tap **Connect & listen**.
    This verifies the connection without messaging your agent.
 3. Open Even Dot from your glasses or phone. When listening is enabled,
-   the glasses stay clear until you say your wake phrase. The default is
-   **Hey** followed by the paired agent’s name, with **Hey Dot** as a fallback.
+   the glasses stay clear until you say your wake phrase. Starting with
+   1.3.0, automatic mode uses **Hey Glassly** on phones with the local
+   detector. Ask your question immediately after the phrase.
    You can also type. Short replies appear together. Longer answers advance
    on their own, and tapping a link label on the phone opens its destination.
 
@@ -38,7 +39,8 @@ Even Dot defaults to your [Glassly transcription source](https://docs.glasslyos.
 For streaming English and Russian transcription, select
 [OpenRouter · Scribe v3 Live](glassly/README.md#openrouter-streaming) in Even Dot settings.
 This option sends audio directly from your phone to OpenRouter after wake-up.
-Custom phrases use continuous transcription while listening. Choose the
+Custom phrases, including **Hey Even**, use continuous transcription while
+listening. On older versions or with a saved custom phrase, choose the
 [local Hey Glassly detector](https://docs.glasslyos.com/app-devs/core-concepts/microphone/wake-word/)
 to start transcription only after a wake. Only the final question goes to the
 bridge. See the [miniapp guide](glassly/README.md) for privacy, controls and

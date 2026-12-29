@@ -1,5 +1,5 @@
 import {afterEach, beforeEach, expect, spyOn, test, vi} from "bun:test"
-import type {MiniappLaunchSource as Source, MiniappSession, RenderElement, TranscriptionData} from "@glassly/miniapp/background"
+import type {MiniappLaunchSource as Source, MiniappSession, RenderElement, TranscriptionData, WakeWordData} from "@glassly/miniapp/background"
 import manifest from "../miniapp.json"
 import {startEvenDot} from "../src/background/app"
 import type {Connection} from "../src/background/bridge"
@@ -23,10 +23,12 @@ afterEach(() => {
 })
 
 // A glasses launch can run without the phone page ever opening.
-async function launch({permission = true, background = false, saved, source = "phone"}: {
-  permission?: boolean; background?: boolean; saved?: Connection; source?: Source
+async function launch({permission = true, background = false, saved, source = "phone", detector = false}: {
+  permission?: boolean; background?: boolean; saved?: Connection; source?: Source; detector?: boolean
 } = {}) {
   let hear: ((data: TranscriptionData) => void) | undefined
+  let wake: ((data: WakeWordData) => void) | undefined
+  let wakeSubscriptions = 0
   let subscriptions = 0
   let tap!: () => void
   let ready!: () => Promise<void>
@@ -54,7 +56,14 @@ async function launch({permission = true, background = false, saved, source = "p
       async requestSurface() { frames.push("requested strip"); return {status: "denied"} },
     },
     input: {onSemantic(kind: string, cb: () => void) { if (kind === "select") tap = cb }},
-    wakeWord: {isAvailable: false},
+    wakeWord: {
+      isAvailable: detector,
+      on(listener: typeof wake) {
+        wakeSubscriptions++
+        wake = listener
+        return () => { wake = undefined }
+      },
+    },
     transcription: {
       hasPermission: permission,
       on(listener: typeof hear) {
@@ -92,6 +101,9 @@ async function launch({permission = true, background = false, saved, source = "p
       if (source === "phone") open()
     },
     subscriptions: () => subscriptions, tap,
+    wakeSubscriptions: () => wakeSubscriptions,
+    listening: () => ({wake: !!wake, transcribing: !!hear}),
+    wake: () => wake?.({phrase: "hey glassly", timestamp: Date.now(), confidence: 0.95}),
     read: () => handlers.read({}) as State,
     say: (text: string, isFinal = true) => hear?.({text, isFinal}),
     send: (text: string) => handlers.send({text}),
@@ -122,6 +134,45 @@ test("phone setup and permission feedback stay on the phone", async () => {
   flush(10000)
   expect(p.frames).toEqual([])
   p.disconnect()
+})
+
+test("automatic wake uses just the detector at idle and shows the mic before words arrive", async () => {
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValueOnce(batch(0, "Yes"))
+  const p = await launch({detector: true, background: true, saved: {...settings, detected: "Mira", enabled: true}})
+  expect(p.listening()).toEqual({wake: true, transcribing: false})
+  p.say("Hey Mira, this should stay private")
+  expect(p.subscriptions()).toBe(0)
+  p.wake()
+  expect(p.read()).toMatchObject({phase: "listening", live: ""})
+  expect(p.listening()).toEqual({wake: true, transcribing: true})
+  flush(1)
+  expect(p.frames.at(-1)).toContain("Listening")
+  expect(fetch).not.toHaveBeenCalled()
+  p.say("Can you hear me?")
+  expect(p.listening()).toEqual({wake: true, transcribing: false})
+  flush()
+  expect(p.read().question).toBe("Can you hear me?")
+  p.wake()
+  expect(p.wakeSubscriptions()).toBe(1)
+  expect(p.subscriptions()).toBe(2)
+  p.tap()
+  expect(p.listening()).toEqual({wake: true, transcribing: false})
+  await p.event("listen", {enabled: false})
+  expect(p.listening()).toEqual({wake: false, transcribing: false})
+  expect(fetch).toHaveBeenCalledTimes(1)
+  p.disconnect()
+})
+
+test("an explicit custom phrase stays selected, and losing a selected detector never opens transcription", async () => {
+  const custom = await launch({detector: true, saved: {...settings, enabled: true, phrase: "Hey Even"}})
+  expect(custom.listening()).toEqual({wake: false, transcribing: true})
+  custom.say("Hey Even")
+  expect(custom.read().phase).toBe("listening")
+  custom.disconnect()
+  const unavailable = await launch({saved: {...settings, enabled: true, phrase: "Hey Glassly"}})
+  expect(unavailable.listening()).toEqual({wake: false, transcribing: false})
+  expect(unavailable.read().error).toContain("unavailable")
+  unavailable.disconnect()
 })
 
 test.each(["phone", "glasses"] as const)("a %s launch waits silently and rearms after cancel or timeout", async source => {

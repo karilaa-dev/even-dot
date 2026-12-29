@@ -8,7 +8,6 @@ const VISIBLE_MS = 45000
 const EXIT_MS = 170
 
 export function glassesDisplay(session: MiniappSession, agent: () => string) {
-  const renderer = new LatestRenderScheduler(() => 80)
   let view: View | undefined
   let layout: ReturnType<typeof cards> | undefined
   let overlay: View | undefined
@@ -29,6 +28,9 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
   let blocked = false
   let disposed = false
   let mainVisible = false
+  // A blocked wake needs a main render, a strip request and a strip render.
+  // Don't put two frame delays between those steps before the mic appears.
+  const renderer = new LatestRenderScheduler(() => overlay?.kind === "listening" && !strip ? 0 : 80)
 
   const handlesInput = () => !!(view || overlay) && !exiting && !blocked && !session.paused
 
@@ -195,10 +197,10 @@ export function glassesDisplay(session: MiniappSession, agent: () => string) {
   // dismissed conversation, even if the phone still has its history.
   function capture(text: string) {
     if (session.paused) return
-    if (!overlay) {
-      if (!strip) blocked = false
-      if ((view?.kind !== "replies" && view?.kind !== "asking" && view?.kind !== "checking") || exiting) reset()
-    }
+    // Screen ownership may have changed since a previous denied request.
+    const firstWords = overlay?.kind === "listening" && !!text
+    if (!strip && (!overlay || (blocked && firstWords))) blocked = denied = false
+    if (!overlay && ((view?.kind !== "replies" && view?.kind !== "asking" && view?.kind !== "checking") || exiting)) reset()
     clearTimeout(timer)
     overlay = {kind: text ? "transcribing" : "listening", text, docked: !!view}
     const caps = session.capabilities

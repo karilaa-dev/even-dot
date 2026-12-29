@@ -5,7 +5,8 @@ import {BAD_AUDIO, NO_AUDIO, openScribe, pcm, type ScribeSession} from "./scribe
 
 // Android may spend up to 9s starting local STT after a native detection.
 export const LISTEN_MS = 15000
-const BUFFER_MS = 800
+// Match the host's four-second handoff window for delayed wake notifications.
+const BUFFER_MS = 4000
 
 interface Speech {
   wakeWord: Pick<WakeWordModule, "on">
@@ -26,6 +27,9 @@ export function listen(
   let timer: ReturnType<typeof setTimeout> | undefined
   let deadline = 0
   let armed = false
+  let captureId = 0
+  let lastWake = 0
+  let hasWords = false
   let provisionalWake = false
   let ignoreUntil = 0
   let speaker: string | undefined
@@ -51,6 +55,7 @@ export function listen(
   }
 
   function reset() {
+    captureId++
     clearTimeout(timer)
     clearTimeout(hardStop)
     stream?.close()
@@ -58,7 +63,7 @@ export function listen(
     dropAudio()
     received = false
     deadline = 0
-    armed = provisionalWake = false
+    armed = provisionalWake = hasWords = false
     speaker = undefined
     if (native) {
       offSpeech?.()
@@ -90,6 +95,7 @@ export function listen(
   }
 
   function show(text: string) {
+    hasWords = !!text
     clearTimeout(timer)
     deadline = Date.now() + LISTEN_MS
     timer = setTimeout(() => stream && !received ? fail(NO_AUDIO) : cancel(), LISTEN_MS)
@@ -131,10 +137,14 @@ export function listen(
     if (stopped || armed) return
     armed = true
     speaker = speakerId
+    const now = Date.now()
+    // Publish the cue in the wake callback, before starting the recognizer
+    // or opening a socket. The host (or our PCM buffer) already has audio.
+    show("")
+    if (!armed) return
     if (settings.scribe) {
       if (!speech.mic || !settings.openRouterKey) return fail(NO_AUDIO)
       if (inline && !pending) return fail("Say the wake phrase, then wait for Listening before asking.")
-      const now = Date.now()
       const start = detectedAt !== undefined && detectedAt >= now - BUFFER_MS ? detectedAt : now
       const first = native ? recent.filter(frame => frame.at > start).map(frame => frame.bytes).join("") :
         inline ? pending : cue === undefined ? "" : pending.slice(cue)
@@ -146,10 +156,20 @@ export function listen(
       if (first) {
         received = true
         stream.push(first)
-        if (!armed) return
       }
-    } else if (native) offSpeech = subscribe()
-    show("")
+    } else if (native) {
+      const id = captureId
+      let off: () => void
+      try {
+        off = subscribe()
+      } catch {
+        if (id === captureId) fail("Glassly couldn’t start transcription. Try the wake phrase again.")
+        return
+      }
+      // A host may synchronously deliver an already buffered transcript.
+      if (id === captureId) offSpeech = off
+      else off()
+    }
   }
 
   function hear(data: TranscriptionData, cloud = false) {
@@ -211,16 +231,34 @@ export function listen(
       return
     }
     if (settings.scribe && !cloud) return arm(data.speakerId, true)
-    stop()
+    // Only the question is over. Recreating all of the subscriptions here
+    // briefly disables detection and can miss a fast follow-up.
+    reset()
     submit(question)
   }
 
   function subscribe() {
-    return speech.transcription.on(data => hear(data), {forceLocal: !!settings.scribe || settings.localOnly})
+    const id = captureId
+    return speech.transcription.on(data => {
+      if (!native || id === captureId) hear(data)
+    }, {forceLocal: !!settings.scribe || settings.localOnly})
   }
 
   if (settings.scribe) captureAudio()
-  if (native) offWake = speech.wakeWord.on(({timestamp}) => arm(undefined, false, timestamp))
+  if (native) offWake = speech.wakeWord.on(({timestamp}) => {
+    if (stopped) return
+    // A second detection while the recognizer is still starting gives the
+    // wearer a fresh listening window without interrupting the first words.
+    if (armed) {
+      if (!hasWords && timestamp > lastWake) {
+        lastWake = timestamp
+        show("")
+      }
+      return
+    }
+    lastWake = timestamp
+    arm(undefined, false, timestamp)
+  })
   else {
     offSpeech = subscribe()
     // A custom phrase and its question can share an utterance. Keep only
